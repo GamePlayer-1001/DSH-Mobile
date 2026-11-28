@@ -1,0 +1,179 @@
+/**
+ * HTTP routes: bootstrap, phone action results, Live Activity tokens, push registration, persona, presence, reminders, memory, assistant mode.
+ *
+ * Moved verbatim out of handleApi in lib/index.js (T-53). `deps` is the plugin's live state (see
+ * routeDeps in lib/index.js). A request that is not one of these sets miss.now and returns NOT_HANDLED, so
+ * handleApi goes on (see runRouteGroups in ./route-groups.js).
+ */
+import { FILE_RANGE_CAPABILITIES } from "../api-helpers.js";
+import { readBody, requireGet, requirePost, sendError, sendJson } from "../http-util.js";
+import { protocolInfo } from "../protocol.js";
+import { EVENT_TIMELINE_CAPABILITIES } from "../timeline.js";
+import { turnOutlineCapabilityOf } from "../turn-outline.js";
+import { NOT_HANDLED } from "./route-groups.js";
+
+export async function handleAppStateRoutes(deps, req, res, url, rest, method, miss) {
+	const {
+		agentSessionId, assistantPrefs, authEnabled, basePath, config, ctx, error, handleMemory, handlePersona,
+		handleReminders, ipv4Addresses, lanNoiseUrls, lanPort, liveActivity, noteUserActivity, phoneActions, phonePush, pluginVersion,
+		privateFirst, proactive, proactiveIdleMs, readJson, sessionTitleOf, shortSessionId,
+	} = deps;
+	if (rest === "/bootstrap") {
+		if (requireGet(method, res)) return;
+		const agents = ctx.get("agents");
+		const sessions = ctx.get("sessions");
+		// 附标题（sessionTitleOf，空则兜底短码），供悬浮球/客户端"运行中会话"直接展示标题而非 session id
+		const agentList = agents
+			? agents.list().map((agent) => {
+				// agentId 与 sessionId 不是同一标识（session: 前缀/子代理场景），
+				// App 端按 session 维护页面状态：bootstrap 必须一并下发映射，
+				// 否则冷启动/重连后只能等 agent/status 变化帧才知道会话在跑。
+				const sid = agentSessionId(agent);
+				const s = sessions?.get(sid);
+				return {
+					id: agent.id,
+					sessionId: sid,
+					status: agent.status,
+					hasPending: agent.inbox?.hasPending ?? false,
+					title: sessionTitleOf(s) ?? shortSessionId(sid),
+				};
+			})
+			: [];
+		const sessionList = sessions
+			? sessions.list().map((session) => ({ id: session.id, createdAt: session.header.createdAt, cwd: session.header.cwd, title: sessionTitleOf(session) ?? shortSessionId(session.id) }))
+			: [];
+		// v2.9.0：LAN 桥**实际监听成功**时首选地址 = 桥地址（手机可达），回环地址仅本机自连兜底；
+		// 绑定失败（EADDRINUSE/端口非法）→ 回退 webserver 地址，扫码不指向死端口
+		const urls = deps.lanBridgeListening
+			? [...privateFirst(ipv4Addresses()).map((ip) => `http://${ip}:${lanPort}`), `http://127.0.0.1:${ctx.webServer.port}`]
+			: [...privateFirst(ipv4Addresses()), "127.0.0.1"].map((ip) => `http://${ip}:${ctx.webServer.port}`);
+		sendJson(res, 200, {
+			ok: true,
+			auth: { enabled: authEnabled },
+			server: { port: ctx.webServer.port, urls, path: basePath },
+			plugin: { name: "dsh-mobile-remote", version: pluginVersion() },
+			// T-61: protocol range, optional features and the oldest app it works with.
+			...protocolInfo(phoneActions.features()),
+			capabilities: {
+				eventTimeline: EVENT_TIMELINE_CAPABILITIES,
+				// 宿主是否**真的**挂了 `turnOutline` 投影单元、且观察接口可用，决定声明是
+				// "支持"还是"能力缺失"——App 先读声明再决定是否渲染未加载刻度（不按宿主版本推断）。
+				turnOutline: turnOutlineCapabilityOf(ctx),
+				// v3.2.3：普通文件下载支持 Range/HEAD/ETag（大文件续传 + 前缀预览）。
+				fileRange: FILE_RANGE_CAPABILITIES,
+				// T-25：局域网加密通道。有这一项 = 手机可以在这些地址上走 Noise，不再在局域网上发口令。
+				// （T-61 的特性列表里对应 "lan-noise"。）
+				...(lanNoiseUrls().length > 0 ? { lanNoise: { version: 1, urls: lanNoiseUrls() } } : {}),
+				// v3.2.4（issue #55）：手机端待办等待上限（仅供显示剩余时间，结算仍以服务端为准）。
+				hold: {
+					version: 1,
+					onlineMs: Math.max(0, Number(config.pendingTimeoutMs ?? 120_000) || 0),
+					offlineMs: Math.max(0, Number(config.offlineHoldMs ?? 300_000) || 0),
+				},
+			},
+			agents: agentList,
+			sessions: sessionList,
+		});
+		return;
+	}
+
+	if (rest === "/phone-action-result" && await phoneActions.handle(req, res, method)) return; // T-41
+	if (rest === "/live-activity/token" && await liveActivity.handle(req, res, method)) return; // T-36: Live Activity push token
+	if (rest === "/push/register" && await phonePush.handle(req, res, method)) return; // T-42: push token + end-to-end key
+	// Persona cards (T-31): list, import (the app gates import on its entitlement), delete.
+	if (rest === "/persona" || rest.startsWith("/persona/")) {
+		if (await handlePersona(req, res, rest, method)) return;
+	}
+
+	// The main app came to the foreground (T-32 fix): the only signal for "the user returned".
+	// The floating pet's event stream never sends it. `awayMs`: how long the app was in the
+	// background (absent after a cold start). A return needs the app away ≥ the idle window and
+	// no message typed in any client meanwhile; news is what finished since the later of the
+	// last typed message, the app going to the background, and the last news already sent.
+	if (rest === "/presence") {
+		if (requirePost(method, res)) return;
+		const body = await readJson(req, res);
+		if (body === undefined) return;
+		if (body?.state === "background") {
+			// A-14: pushes go out again while the app is in the background. Not a reaction, not activity.
+			deps.presenceState = "background";
+			sendJson(res, 200, { ok: true });
+			return;
+		}
+		if (body?.state !== "foreground") return error(res, 400, "bad-request", "state must be \"foreground\" or \"background\"");
+		const wasBackground = deps.presenceState === "background";
+		deps.presenceState = "foreground";
+		const t = Date.now();
+		const idleMs = proactiveIdleMs();
+		const awayMs = Number.isFinite(body.awayMs) && body.awayMs >= 0 ? body.awayMs : null;
+		const wasAway = (awayMs === null || awayMs >= idleMs) && t - deps.lastTypedAt >= idleMs;
+		if (wasAway) {
+			deps.returned = { at: t, since: Math.max(deps.lastTypedAt, awayMs === null ? 0 : t - awayMs, deps.newsCursor) };
+			if (config.proactive?.enabled) setImmediate(() => void proactive.tick());
+		} else if (wasBackground && config.proactive?.enabled) {
+			setImmediate(() => void proactive.tick()); // anything held while it was in the background
+		}
+		noteUserActivity(); // opening the app is a reaction (silence decay)
+		sendJson(res, 200, { ok: true, returned: wasAway });
+		return;
+	}
+
+	// Reminders (T-32): the "coming due" material of proactive messages.
+	if (rest === "/reminders" || rest.startsWith("/reminders/")) {
+		if (await handleReminders(req, res, rest, method)) return;
+	}
+
+	// 长期记忆（v3.3.0，T7）：/api/memory 下的列表 / 检索 / 新增 / 编辑 / 删除 / 导出。
+	if (rest === "/memory" || rest.startsWith("/memory/")) {
+		await handleMemory(req, res, url, rest, method);
+		return;
+	}
+
+	// 助手偏好（v3.3.0，T9）：读取 / 切换模式与人格。
+	//
+	// 为什么必须走服务端：模式决定 agent 能看到哪些记忆，人格决定它怎么说话——
+	// 两件事都发生在电脑上。只写手机本地的话，切换只是换了一句提示，
+	// 电脑上的助手毫不知情，用户回到对话里会发现"没变"。
+	if (rest === "/assistant") {
+		if (method === "GET") {
+			sendJson(res, 200, { ok: true, ...assistantPrefs.get() });
+			return;
+		}
+		if (method === "PATCH" || method === "POST") {
+			let body;
+			try {
+				// readBody 返回的是原始字符串（见 http-util.js），这里必须自己 parse——
+				// 直接当对象用会永远读到 undefined，于是非法值不被拦、正常值也写不进去。
+				body = JSON.parse(await readBody(req));
+			} catch {
+				return error(res, 400, "bad-request", "请求体不是合法 JSON");
+			}
+			if (body === null || typeof body !== "object" || Array.isArray(body)) {
+				return error(res, 400, "bad-request", "请求体必须是对象");
+			}
+			try {
+				const { changed, ...next } = assistantPrefs.set({
+					mode: body.mode,
+					persona: body.persona,
+					// 只有请求里带了 quietHours 才改它——App 切换模式时不该顺手
+					// 把用户设好的安静时段冲回默认。
+					quietHours: body.quietHours,
+					// T-15: the app's switch for the break reminder; absent = unchanged.
+					breakReminder: body.breakReminder,
+					// T-31: the persona card the user picked; "none"/null = no card; absent = unchanged.
+					personaCard: body.personaCard,
+				});
+				if (changed) noteUserActivity(); // A-20: an automatic re-sync is not someone working
+				sendJson(res, 200, { ok: true, ...next });
+			} catch (err) {
+				// 非法值要明说，不能静默保留旧值——用户会以为切换成功了。
+				error(res, 400, "bad-request", err?.message ?? "invalid value");
+			}
+			return;
+		}
+		sendError(res, 405, "method-not-allowed");
+		return;
+	}
+	miss.now = true;
+	return NOT_HANDLED;
+}

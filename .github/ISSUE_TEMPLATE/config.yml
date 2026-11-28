@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 使用帮助 / Help
+    url: https://dsh.claud.ing/support/
+    about: 连接、配对、订阅等使用问题 / Connecting, pairing, subscriptions
+  - name: 安全问题 / Security issue
+    url: https://github.com/GamePlayer-1001/DSH-Mobile/security/advisories/new
+    about: 私下报告漏洞 / Report a vulnerability privately

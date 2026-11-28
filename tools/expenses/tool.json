@@ -1,0 +1,9 @@
+{
+  "schema": "dsh-mobile.tool/1",
+  "id": "expenses",
+  "name": "记账 Expenses",
+  "version": "1.0.0",
+  "description": "Log spending by category; monthly total, stored on the phone only. 按类别记账，本月合计，数据只存在手机上。",
+  "author": "GamePlayer-1001",
+  "license": "MIT"
+}

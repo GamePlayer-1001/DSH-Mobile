@@ -1,0 +1,172 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  /* Colours the app gives its own built-in copy; a tool installed from a computer brings its own. */
+  :root { --bg:#EEF0F8; --ink:#1B2038; --ink3:#8A90A6; --line:#E6E9F3; --surface:#FFFFFF;
+    --brand:#3B5BFF; --onBrand:#FFFFFF; color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0E1116; --ink:#E6E8EC; --ink3:#8A93A0; --line:#232A33; --surface:#161B22;
+      --brand:#6C8CFF; --onBrand:#FFFFFF; }
+  }
+</style>
+<script>
+  // Interface strings by the phone's language (the built-in copy gets them from the app).
+  window.DSH_LOCALE = navigator.language;
+  window.DSH_STRINGS = /^zh/i.test(navigator.language || "") ? {"amount": "金额", "date": "日期", "category": "类别", "note": "备注", "notePlaceholder": "可不填", "add": "记一笔", "total": "本月合计", "empty": "这个月还没有记录。", "delete": "删除", "deleteConfirm": "删除这一笔？", "cat_food": "餐饮", "cat_transport": "交通", "cat_shopping": "购物", "cat_bills": "账单", "cat_fun": "娱乐", "cat_health": "健康", "cat_other": "其他"} : {"amount": "Amount", "date": "Date", "category": "Category", "note": "Note", "notePlaceholder": "Optional", "add": "Add expense", "total": "Total this month", "empty": "Nothing logged this month.", "delete": "Delete", "deleteConfirm": "Delete this expense?", "cat_food": "Food", "cat_transport": "Transport", "cat_shopping": "Shopping", "cat_bills": "Bills", "cat_fun": "Fun", "cat_health": "Health", "cat_other": "Other"};
+</script>
+<title>Expenses</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; font-size: 15px; }
+  body { padding: 12px 14px calc(24px + env(safe-area-inset-bottom)); max-width: 640px; margin: 0 auto; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 14px; margin-bottom: 12px; }
+  .row { display: flex; gap: 8px; }
+  .row > * { flex: 1; min-width: 0; }
+  label { display: block; font-size: 12px; color: var(--ink3); margin: 0 0 4px 2px; }
+  input, select { width: 100%; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+    border-radius: 10px; padding: 10px; margin-bottom: 10px; -webkit-appearance: none; appearance: none;
+    font-size: 16px; /* below 16px iOS zooms the page in on focus */ }
+  button { font: inherit; border: 0; border-radius: 12px; padding: 12px; cursor: pointer; }
+  #add { width: 100%; background: var(--brand); color: var(--onBrand); font-weight: 600; }
+  #add:disabled { opacity: 0.5; }
+  .month { display: flex; align-items: center; justify-content: space-between; margin: 4px 2px 8px; }
+  .month b { font-size: 16px; }
+  .month button { background: transparent; color: var(--brand); font-size: 20px; padding: 4px 12px; }
+  .total { font-size: 30px; font-weight: 600; margin: 2px 0 10px; }
+  .bar { display: flex; align-items: center; gap: 8px; font-size: 13px; margin: 6px 0; }
+  .bar span:first-child { width: 96px; color: var(--ink3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bar .track { flex: 1; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+  .bar .fill { height: 100%; background: var(--brand); border-radius: 4px; }
+  .bar span:last-child { min-width: 70px; text-align: right; }
+  .item { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+  .item:first-child { border-top: 0; }
+  .item .what { flex: 1; min-width: 0; }
+  .item .what div:last-child { font-size: 12px; color: var(--ink3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .amt { font-weight: 600; }
+  .item button { background: transparent; color: var(--ink3); padding: 6px 8px; font-size: 16px; }
+  .empty { color: var(--ink3); text-align: center; padding: 16px 0; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="row">
+    <div><label for="amount" data-s="amount"></label><input id="amount" inputmode="decimal" autocomplete="off" placeholder="0.00"></div>
+    <div><label for="date" data-s="date"></label><input id="date" type="date"></div>
+  </div>
+  <div class="row">
+    <div><label for="category" data-s="category"></label><select id="category"></select></div>
+    <div><label for="note" data-s="note"></label><input id="note" maxlength="80" autocomplete="off"></div>
+  </div>
+  <button id="add" data-s="add" disabled></button>
+</div>
+<div class="month"><button id="prev" aria-label="previous">‹</button><b id="monthName"></b><button id="next" aria-label="next">›</button></div>
+<div class="card">
+  <label data-s="total"></label>
+  <div class="total" id="total"></div>
+  <div id="bars"></div>
+</div>
+<div class="card" id="list"></div>
+<script>
+(function () {
+  'use strict';
+  var S = window.DSH_STRINGS || {};
+  var locale = window.DSH_LOCALE || undefined;
+  var KEY = 'dsh.expenses.v1';
+  var CATS = ['food', 'transport', 'shopping', 'bills', 'fun', 'health', 'other'];
+  function s(k) { return S[k] || k; }
+  function load() {
+    try { var v = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; }
+  }
+  var items = load();
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(items)); } catch (e) {} }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function iso(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  var today = new Date();
+  var month = new Date(today.getFullYear(), today.getMonth(), 1);
+  var nf;
+  try { nf = new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }); } catch (e) { nf = { format: function (v) { return v.toFixed(2); } }; }
+  var mf;
+  try { mf = new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'long' }); } catch (e) { mf = { format: function (d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1); } }; }
+  var df;
+  try { df = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }); } catch (e) { df = { format: iso }; }
+
+  document.querySelectorAll('[data-s]').forEach(function (el) { el.textContent = s(el.getAttribute('data-s')); });
+  document.getElementById('note').placeholder = s('notePlaceholder');
+  var amountEl = document.getElementById('amount');
+  var dateEl = document.getElementById('date');
+  var catEl = document.getElementById('category');
+  var noteEl = document.getElementById('note');
+  var addEl = document.getElementById('add');
+  CATS.forEach(function (c) { var o = document.createElement('option'); o.value = c; o.textContent = s('cat_' + c); catEl.appendChild(o); });
+  dateEl.value = iso(today);
+
+  function amount() {
+    var v = parseFloat(String(amountEl.value).replace(',', '.'));
+    return isFinite(v) && v > 0 && v < 1e9 ? Math.round(v * 100) / 100 : null;
+  }
+  amountEl.addEventListener('input', function () { addEl.disabled = amount() === null; });
+  addEl.addEventListener('click', function () {
+    var a = amount();
+    if (a === null) return;
+    var d = /^\d{4}-\d{2}-\d{2}$/.test(dateEl.value) ? dateEl.value : iso(today);
+    items.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), amount: a, category: catEl.value, note: noteEl.value.trim().slice(0, 80), date: d });
+    save();
+    amountEl.value = ''; noteEl.value = ''; addEl.disabled = true;
+    var p = d.split('-');
+    month = new Date(+p[0], +p[1] - 1, 1);
+    render();
+  });
+  document.getElementById('prev').addEventListener('click', function () { month = new Date(month.getFullYear(), month.getMonth() - 1, 1); render(); });
+  document.getElementById('next').addEventListener('click', function () { month = new Date(month.getFullYear(), month.getMonth() + 1, 1); render(); });
+
+  function render() {
+    var prefix = month.getFullYear() + '-' + pad(month.getMonth() + 1);
+    var inMonth = items.filter(function (i) { return String(i.date).slice(0, 7) === prefix; })
+      .sort(function (a, b) { return a.date < b.date ? 1 : a.date > b.date ? -1 : 0; });
+    document.getElementById('monthName').textContent = mf.format(month);
+    var total = inMonth.reduce(function (n, i) { return n + i.amount; }, 0);
+    document.getElementById('total').textContent = nf.format(total);
+    var byCat = {};
+    inMonth.forEach(function (i) { byCat[i.category] = (byCat[i.category] || 0) + i.amount; });
+    var bars = document.getElementById('bars');
+    bars.textContent = '';
+    CATS.filter(function (c) { return byCat[c]; }).sort(function (a, b) { return byCat[b] - byCat[a]; }).forEach(function (c) {
+      var row = document.createElement('div'); row.className = 'bar';
+      var name = document.createElement('span'); name.textContent = s('cat_' + c);
+      var track = document.createElement('div'); track.className = 'track';
+      var fill = document.createElement('div'); fill.className = 'fill'; fill.style.width = (total ? byCat[c] / total * 100 : 0) + '%';
+      track.appendChild(fill);
+      var val = document.createElement('span'); val.textContent = nf.format(byCat[c]);
+      row.appendChild(name); row.appendChild(track); row.appendChild(val); bars.appendChild(row);
+    });
+    var list = document.getElementById('list');
+    list.textContent = '';
+    if (inMonth.length === 0) {
+      var e = document.createElement('div'); e.className = 'empty'; e.textContent = s('empty'); list.appendChild(e);
+      return;
+    }
+    inMonth.forEach(function (i) {
+      var row = document.createElement('div'); row.className = 'item';
+      var what = document.createElement('div'); what.className = 'what';
+      var t1 = document.createElement('div'); t1.textContent = s('cat_' + i.category);
+      var p = String(i.date).split('-');
+      var t2 = document.createElement('div'); t2.textContent = df.format(new Date(+p[0], +p[1] - 1, +p[2])) + (i.note ? ' · ' + i.note : '');
+      what.appendChild(t1); what.appendChild(t2);
+      var amt = document.createElement('div'); amt.className = 'amt'; amt.textContent = nf.format(i.amount);
+      var del = document.createElement('button'); del.textContent = '✕'; del.setAttribute('aria-label', s('delete'));
+      del.addEventListener('click', function () {
+        if (!window.confirm(s('deleteConfirm'))) return;
+        items = items.filter(function (x) { return x.id !== i.id; }); save(); render();
+      });
+      row.appendChild(what); row.appendChild(amt); row.appendChild(del); list.appendChild(row);
+    });
+  }
+  render();
+})();
+</script>
+</body>
+</html>

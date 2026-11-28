@@ -1,0 +1,182 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  /* Colours the app gives its own built-in copy; a tool installed from a computer brings its own. */
+  :root { --bg:#EEF0F8; --ink:#1B2038; --ink3:#8A90A6; --line:#E6E9F3; --surface:#FFFFFF;
+    --brand:#3B5BFF; --onBrand:#FFFFFF; color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0E1116; --ink:#E6E8EC; --ink3:#8A93A0; --line:#232A33; --surface:#161B22;
+      --brand:#6C8CFF; --onBrand:#FFFFFF; }
+  }
+</style>
+<script>
+  // Interface strings by the phone's language (the built-in copy gets them from the app).
+  window.DSH_LOCALE = navigator.language;
+  window.DSH_STRINGS = /^zh/i.test(navigator.language || "") ? {"error": "出错了"} : {"error": "Error"};
+</script>
+<title>Calculator</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; user-select: none; -webkit-user-select: none; }
+  body { display: flex; flex-direction: column; padding: 12px 14px calc(14px + env(safe-area-inset-bottom)); }
+  #screen { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-end;
+    padding: 8px 6px 16px; min-height: 120px; overflow: hidden; }
+  #expr { font-size: 22px; color: var(--ink3); min-height: 28px; word-break: break-all; text-align: right; }
+  #out { font-size: 52px; font-weight: 300; line-height: 1.1; word-break: break-all; text-align: right; }
+  #out.small { font-size: 34px; }
+  #keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; max-width: 520px; width: 100%; margin: 0 auto; }
+  button { font: inherit; font-size: 24px; height: 64px; border-radius: 18px; border: 1px solid var(--line);
+    background: var(--surface); color: var(--ink); cursor: pointer; }
+  button:active { filter: brightness(0.92); }
+  button.op { color: var(--brand); font-weight: 600; }
+  button.fn { color: var(--ink3); }
+  button.eq { background: var(--brand); color: var(--onBrand); border-color: var(--brand); }
+</style>
+</head>
+<body>
+<div id="screen"><div id="expr"></div><div id="out">0</div></div>
+<div id="keys">
+  <button class="fn" data-k="C">C</button>
+  <button class="fn" data-k="(">(</button>
+  <button class="fn" data-k=")">)</button>
+  <button class="op" data-k="/">÷</button>
+  <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button>
+  <button class="op" data-k="*">×</button>
+  <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button>
+  <button class="op" data-k="-">−</button>
+  <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
+  <button class="op" data-k="+">+</button>
+  <button class="fn" data-k="%">%</button>
+  <button data-k="0">0</button>
+  <button data-k=".">.</button>
+  <button class="fn" data-k="back" aria-label="Backspace">⌫</button>
+  <button class="eq" data-k="=" style="grid-column: span 4">=</button>
+</div>
+<script>
+(function () {
+  'use strict';
+  var S = window.DSH_STRINGS || {};
+  var locale = window.DSH_LOCALE || undefined;
+  var expr = '';
+  var justEvaluated = false;
+  var exprEl = document.getElementById('expr');
+  var outEl = document.getElementById('out');
+  var SHOW = { '*': '×', '/': '÷', '-': '−' };
+
+  // Tokenise and evaluate with precedence (no eval: the sandbox forbids it anyway).
+  function tokens(s) {
+    var out = [], i = 0;
+    while (i < s.length) {
+      var c = s[i];
+      if (/[0-9.]/.test(c)) {
+        var j = i; while (j < s.length && /[0-9.]/.test(s[j])) j++;
+        var n = s.slice(i, j);
+        if ((n.match(/\./g) || []).length > 1) throw new Error('num');
+        out.push({ t: 'n', v: parseFloat(n) }); i = j; continue;
+      }
+      if ('+-*/()%'.indexOf(c) >= 0) { out.push({ t: c }); i++; continue; }
+      throw new Error('char');
+    }
+    return out;
+  }
+  function evaluate(s) {
+    var ts = tokens(s), p = 0;
+    function peek() { return ts[p]; }
+    function next() { return ts[p++]; }
+    function primary() {
+      var t = next();
+      if (!t) throw new Error('end');
+      if (t.t === '-') return -primary();
+      if (t.t === '+') return primary();
+      var v;
+      if (t.t === 'n') v = t.v;
+      else if (t.t === '(') { v = sum(); var c = next(); if (!c || c.t !== ')') throw new Error('paren'); }
+      else throw new Error('tok');
+      while (peek() && peek().t === '%') { next(); v = v / 100; }
+      return v;
+    }
+    function product() {
+      var v = primary();
+      while (peek() && (peek().t === '*' || peek().t === '/' || peek().t === '(' || peek().t === 'n')) {
+        var t = peek();
+        if (t.t === '(' || t.t === 'n') { v = v * primary(); continue; } // 2(3) = 6
+        next();
+        var r = primary();
+        if (t.t === '*') v = v * r;
+        else { if (r === 0) throw new Error('div0'); v = v / r; }
+      }
+      return v;
+    }
+    function sum() {
+      var v = product();
+      while (peek() && (peek().t === '+' || peek().t === '-')) {
+        var t = next(); var r = product();
+        v = t.t === '+' ? v + r : v - r;
+      }
+      return v;
+    }
+    var v = sum();
+    if (p !== ts.length) throw new Error('trail');
+    if (!isFinite(v)) throw new Error('inf');
+    return v;
+  }
+  function fmt(v) {
+    var r = Math.round(v * 1e10) / 1e10;
+    if (Math.abs(r) >= 1e15 || (Math.abs(r) < 1e-9 && r !== 0)) return r.toExponential(6);
+    try { return new Intl.NumberFormat(locale, { maximumFractionDigits: 10 }).format(r); } catch (e) { return String(r); }
+  }
+  function pretty(s) { return s.replace(/[*\/-]/g, function (c) { return SHOW[c]; }); }
+  function preview() {
+    if (expr === '') return '0';
+    try { return fmt(evaluate(expr)); } catch (e) { return null; }
+  }
+  function render(result) {
+    exprEl.textContent = pretty(expr);
+    var text = result !== undefined ? result : (preview() || outEl.textContent);
+    outEl.textContent = text;
+    outEl.className = text.length > 10 ? 'small' : '';
+  }
+  function press(k) {
+    if (k === 'C') { expr = ''; justEvaluated = false; render('0'); return; }
+    if (k === 'back') { expr = expr.slice(0, -1); justEvaluated = false; render(); return; }
+    if (k === '=') {
+      if (expr === '') return;
+      try {
+        var v = evaluate(expr);
+        var r = String(Math.round(v * 1e10) / 1e10);
+        exprEl.textContent = pretty(expr) + ' =';
+        outEl.textContent = fmt(v);
+        outEl.className = outEl.textContent.length > 10 ? 'small' : '';
+        expr = /e/.test(r) ? '' : r;
+        justEvaluated = true;
+      } catch (e) {
+        outEl.textContent = S.error || 'Error';
+      }
+      return;
+    }
+    if (justEvaluated && /[0-9.(]/.test(k)) expr = '';
+    justEvaluated = false;
+    if (expr.length >= 80) return;
+    expr += k;
+    render();
+  }
+  document.getElementById('keys').addEventListener('click', function (e) {
+    var b = e.target.closest('button');
+    if (b) press(b.getAttribute('data-k'));
+  });
+  document.addEventListener('keydown', function (e) {
+    var k = e.key;
+    if (k === 'Enter') k = '=';
+    if (k === 'Backspace') k = 'back';
+    if (k === 'Escape') k = 'C';
+    if ('0123456789.+-*/()%'.indexOf(k) >= 0 || k === '=' || k === 'back' || k === 'C') { e.preventDefault(); press(k); }
+  });
+  window.dshCalc = { evaluate: evaluate, press: press, state: function () { return { expr: expr, out: outEl.textContent }; } };
+})();
+</script>
+</body>
+</html>

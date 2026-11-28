@@ -1,0 +1,79 @@
+{
+  "name": "@dsh-mobile/mobile-remote",
+  "version": "3.5.1-beta.0",
+  "description": "DSH Mobile：把 DeepSeek Harness 变成随身控制台——手机远程发消息派活、看进度、收通知、审批决策、管理会话；配套 Flutter App（Android、iPhone / iPad）",
+  "homepage": "https://dsh.claud.ing/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GamePlayer-1001/DSH-Mobile.git",
+    "directory": "plugin"
+  },
+  "bugs": {
+    "email": "support@claud.ing",
+    "url": "https://dsh.claud.ing/support/"
+  },
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "docs/PRIVACY-POLICY.md",
+    "docs/PRIVACY-POLICY.en.md",
+    "docs/TERMS-OF-SERVICE.md",
+    "docs/TERMS-OF-SERVICE.en.md",
+    "docs/SUPPORT.md",
+    "docs/USER-GUIDE.zh-CN.md",
+    "README.md",
+    "FAQ.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "keywords": [
+    "deepseek",
+    "dsh",
+    "mobile",
+    "remote",
+    "agent"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.9.0",
+    "dsh": ">=0.2.1-rc.2 <0.4.0-0"
+  },
+  "dependencies": {
+    "@noble/ciphers": "2.4.0",
+    "qrcode": "^1.5.4",
+    "werift": "0.27.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-credentials": ">=0.2.1-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-sandbox-policy": ">=0.2.1-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-scope": ">=0.2.1-rc.2 <0.4.0",
+    "@deepseek-ai/schemastery": ">=3.18.1",
+    "dsh-codex-connect": ">=0.1.0-alpha.4.5"
+  },
+  "peerDependenciesMeta": {
+    "dsh-codex-connect": {
+      "optional": true
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

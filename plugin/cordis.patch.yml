@@ -1,0 +1,36 @@
+# Shipped inside the package (package.json -> dsh.bundle.patch).
+#
+# `dsh plugin --profile <web|desktop> add <this package>` appends the package to the profile's bundle list, and
+# this file becomes one of the profile's patch layers. Nothing has to be written into your own cordis.patch.yml.
+#
+#   authToken: "@auto"       generate a strong access token on first start, keep it in
+#                            $DSH_HOME/mobile-remote/auth-token (default ~/.dsh/mobile-remote/)
+#                            and print it with the address in the DSH log
+#   lanBridge.enabled: auto  open the LAN bridge only when the DSH web server listens on loopback only:
+#                            DSH Desktop always, and `dsh web` too since DSH 0.2.1 (it binds 127.0.0.1
+#                            by default and refuses wildcard binds)
+#   relay.enabled: true      allow the end-to-end encrypted relay, so a phone can connect from any network.
+#                            The PC connects to the relay only after a phone has been paired through it (or while
+#                            a pairing code from the desktop "Remote access" panel is waiting): a fresh install
+#                            with no paired phone makes no relay connection. LAN direct keeps the same address
+#                            and token. Set false to never use the relay.
+#   relay.urls               relay endpoints (wss:// only); defaults to the project's public relays: Cloudflare and
+#                            the Hong Kong node (T-48, for mainland phones). The PC holds one idle socket to each.
+#
+# To change anything, override the same entry in your own profile cordis.patch.yml:
+#   - id: mobile-remote
+#     config: { path: /m, authToken: "<your own token>", lanBridge: { enabled: false }, relay: { enabled: false } }
+# (a patch replaces the whole config object, so repeat the fields you want to keep).
+- insert:
+    - id: mobile-remote
+      name: '@dsh-mobile/mobile-remote'
+      config:
+        path: /m
+        authToken: '@auto'
+        lanBridge:
+          enabled: 'auto'
+        relay:
+          enabled: true
+          urls:
+            - wss://dsh.claud.ing
+            - wss://hk-relay.dsh.claud.ing

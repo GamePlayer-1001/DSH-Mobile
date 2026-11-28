@@ -1,0 +1,23 @@
+{
+  "schema": "dsh-mobile.tool-index/1",
+  "tools": [
+    {
+      "id": "calculator",
+      "name": "计算器 Calculator",
+      "version": "1.0.0",
+      "description": "Four-function calculator with brackets. 带括号的四则运算计算器。",
+      "author": "GamePlayer-1001",
+      "license": "MIT",
+      "path": "tools/calculator"
+    },
+    {
+      "id": "expenses",
+      "name": "记账 Expenses",
+      "version": "1.0.0",
+      "description": "Log spending by category; monthly total, stored on the phone only. 按类别记账，本月合计，数据只存在手机上。",
+      "author": "GamePlayer-1001",
+      "license": "MIT",
+      "path": "tools/expenses"
+    }
+  ]
+}
