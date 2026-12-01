@@ -10,11 +10,11 @@
 
 ## DSH Plugin 收录声明 / DSH Plugin listing
 
-本项目授权 [DSH Plugin](https://dsh-plugin.org/)（https://dsh-plugin.org/）收录本仓库，并在该站展示插件信息。
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
 This project authorizes [DSH Plugin](https://dsh-plugin.org/) (https://dsh-plugin.org/) to list this repository and display the plugin's information on that site.
 
 - **一句话价值 / What it does:** 装上后，电脑上的 DeepSeek Harness 多出一个手机控制台，人不在电脑前也能发消息派活、看进度、收通知、审批决策、管理会话。 / Adds a phone console to DeepSeek Harness: send work, watch progress, get notifications, approve actions and manage sessions away from the computer.
-- **能力分类 / Category:** 远程与移动 / remote
+- **能力分类 / Category:** 界面与体验 / interface
 - **安装 / Install** (npm 包 / package `@dsh-mobile/mobile-remote`):
 
 ```bash
