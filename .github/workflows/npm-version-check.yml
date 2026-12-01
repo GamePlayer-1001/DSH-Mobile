@@ -1,0 +1,46 @@
+name: npm-version-check
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths: [package.json, plugin/package.json]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  versions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Root and plugin manifests agree
+        run: |
+          node -e '
+            const r = require("./package.json"), p = require("./plugin/package.json");
+            if (r.name !== p.name || r.version !== p.version) {
+              console.error(`root ${r.name}@${r.version} differs from plugin/ ${p.name}@${p.version}`);
+              process.exit(1);
+            }'
+      - name: Repository version matches npm latest
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name=$(node -p 'require("./package.json").name')
+          repo_version=$(node -p 'require("./package.json").version')
+          npm_version=$(npm view "$name" dist-tags.latest)
+          echo "repo=$repo_version npm=$npm_version"
+          [ "$repo_version" = "$npm_version" ] && exit 0
+          title="npm latest is $npm_version but the repository mirrors $repo_version"
+          if [ -n "$(gh issue list --state open --label npm-sync --search "$title in:title" --json number --jq '.[].number')" ]; then
+            exit 0
+          fi
+          gh label create npm-sync --color BFD4F2 --description "npm and repository versions differ" 2>/dev/null || true
+          gh issue create --label npm-sync --title "$title" \
+            --body "The npm dist-tag latest of \`$name\` is \`$npm_version\`; this repository's package.json says \`$repo_version\`. The maintainer syncs plugin/ from the release tag (tools/sync-public.mjs). dsh-plugin.org compares the two versions."
