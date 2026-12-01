@@ -13,6 +13,7 @@
  */
 import http from "node:http";
 import { Readable } from "node:stream";
+import { RST } from "./mux.js";
 
 const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
 const DROP_REQUEST = new Set([
@@ -47,13 +48,23 @@ export function checkPath(rawPath, basePath) {
 /** `check` 仅供测试：换成「全部放行」来验证第二、三层防护在白名单失守时仍然成立。生产不传。 */
 export function createHttpReplayer({ port, basePath, relayToken, ipToken, peerHeader, ipHeader, maxBodyBytes = 64 * 1024 * 1024, check = checkPath }) {
 	return async function serve(stream, device) {
+		// OPEN and cancellation may cross before the scheduled onRequest runs.
+		if (stream.signal.aborted) return;
 		let responded = false;
-		const reply = (status, code) => {
-			if (responded) return stream.reset(5);
+		const reset = () => stream.reset(RST.INTERNAL);
+		// This also runs in EventEmitter callbacks, outside onRequest's Promise.
+		// Neither respond() nor write() may escape that boundary when the phone left.
+		const reply = async (status, code) => {
+			if (stream.signal.aborted) return;
+			if (responded) return reset();
 			responded = true;
-			stream.respond(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-			stream.write(JSON.stringify({ ok: false, error: code }));
-			stream.end();
+			try {
+				stream.respond(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+				await stream.write(JSON.stringify({ ok: false, error: code }));
+				stream.end();
+			} catch {
+				reset();
+			}
 		};
 		if (!METHODS.has(stream.method)) return reply(405, "method-not-allowed");
 		const bad = check(stream.path, basePath);
@@ -77,7 +88,7 @@ export function createHttpReplayer({ port, basePath, relayToken, ipToken, peerHe
 			if (received > maxBodyBytes) {
 				upstream.destroy();
 				body.destroy();
-				reply(413, "body-too-large");
+				void reply(413, "body-too-large");
 			}
 		});
 		body.on("error", () => upstream.destroy());
@@ -85,7 +96,7 @@ export function createHttpReplayer({ port, basePath, relayToken, ipToken, peerHe
 
 		upstream.on("response", async (up) => {
 			try {
-				if (responded) return up.destroy();
+				if (responded || stream.signal.aborted) return up.destroy();
 				responded = true;
 				const out = {};
 				for (const [k, v] of Object.entries(up.headers)) if (!DROP_RESPONSE.has(k) && v !== undefined) out[k] = Array.isArray(v) ? v.join(", ") : v;
@@ -94,12 +105,12 @@ export function createHttpReplayer({ port, basePath, relayToken, ipToken, peerHe
 				stream.end();
 			} catch {
 				up.destroy(); // 手机取消了（SSE 关闭）或隧道断了：别再拉上游
-				stream.reset(5); // 上游也可能截断响应；必须让手机读流失败，不能一直等 END
+				reset(); // 上游也可能截断响应；必须让手机读流失败，不能一直等 END
 			}
 		});
 		upstream.on("error", () => {
-			if (!responded) reply(502, "upstream-unavailable");
-			else stream.reset(5);
+			if (!responded) void reply(502, "upstream-unavailable");
+			else reset();
 		});
 	};
 }

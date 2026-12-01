@@ -181,7 +181,12 @@ class StreamState {
 	/** 本地中止：通知对端并释放。 */
 	reset(code = RST.CANCEL) {
 		if (this.closed) return;
-		this.session._sendFrame(T.RST, this.id, u16(code));
+		try {
+			this.session._sendFrame(T.RST, this.id, u16(code));
+		} catch {
+			// Reset is best-effort cleanup: a dead transport cannot carry RST, but
+			// must not prevent teardown or reject an onRequest error handler again.
+		}
 		this.teardown(new MuxError("reset", code));
 	}
 	/** err 为空 = 双方都正常结束：不能让还没读完的正文报错，也不是「被取消」。 */
