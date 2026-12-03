@@ -135,7 +135,7 @@ export function resolveLanBridgePort(setting, port, webPort) {
  */
 export function formatConnectionBanner({ addresses, token, tokenIsAuto, tokenNew = true, tokenFile, persistError, authEnabled = true }) {
 	const [first, ...rest] = addresses;
-	const lines = ["mobile-remote ▶ 手机 App 连接信息 / Phone app connection"];
+	const lines = ["mobile-remote：手机 App 连接信息 / Phone app connection"];
 	lines.push(`  电脑地址 Address : ${first}`);
 	for (const extra of rest) lines.push(`                     ${extra}  (备用 alternative)`);
 	if (!authEnabled) {
@@ -147,7 +147,7 @@ export function formatConnectionBanner({ addresses, token, tokenIsAuto, tokenNew
 	} else if (tokenIsAuto) {
 		lines.push(`  访问口令 Token   : ${token}`);
 		if (persistError) {
-			lines.push("  ⚠ 口令无法写入磁盘：重启后会变化，手机需要重新配对 / token could not be saved and changes on restart");
+			lines.push("  注意：口令无法写入磁盘：重启后会变化，手机需要重新配对 / token could not be saved and changes on restart");
 		} else if (tokenFile) {
 			lines.push(`  （口令保存在 ${tokenFile}，重启不变 / persisted across restarts）`);
 		}

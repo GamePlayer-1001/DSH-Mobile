@@ -43,9 +43,10 @@
  */
 import { randomBytes } from "node:crypto";
 import { b64u, concat, ed25519Sign, hex } from "./crypto.js";
-import { MuxError, MuxSession } from "./mux.js";
+import { MuxError, MuxSession, RST } from "./mux.js";
 import { NoiseResponder } from "./noise.js";
 import { SIGNAL_BUDGET, decodeSignal, encodeSignal } from "./signal.js";
+import { HostLiveUpgrade, liveControl } from "./live-upgrade.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -55,6 +56,8 @@ export const AUTH_CONTEXT = "dsh-relay-host-v1";
 /** What this PC tells the relay it can do (`/v1/host/<room>?caps=…`, a comma list). */
 /** `push` (T-35): the relay may hand this PC lock-screen answers (`{t:"answer", d}`, a box only the paired phone seals). */
 export const HOST_CAPS = Object.freeze(["signal", "push"]);
+/** A lock-screen answer box is at most this many characters: the relay's ANSWER_MAX_CHARS (relay/hub.js, audit F1). */
+export const MAX_ANSWER_CHARS = 4800;
 
 export class RelayConnector {
 	/**
@@ -74,6 +77,8 @@ export class RelayConnector {
 		this.links = urls.map((url) => new RelayLink(this, url.replace(/\/+$/, "")));
 		/** 局域网直连的会话（每条一个 DirectLink）。与中继无关：中继停着也照常接。 */
 		this.direct = new Set();
+		// Logical roots retained after their original physical transport has drained.
+		this.liveSessions = new Map();
 		this.stopped = true;
 		this.unsubscribe = devices.onRevoke((id) => this.dropDevice(id));
 		/** onSignal() 注册的监听者（T-26）。 */
@@ -86,7 +91,7 @@ export class RelayConnector {
 		this.answerHandlers.add(handler);
 		return () => this.answerHandlers.delete(handler);
 	}
-	static TIMING = Object.freeze({ handshakeMs: 15_000, pingMs: 20_000, pongMs: 10_000, firstFrameMs: 15_000, backoffMinMs: 1_000, backoffMaxMs: 30_000, maxSessionsPerLink: 16, kickAckMs: 2_000, maxDirect: 16, maxDirectPerIp: 4, directHelloMs: 3_000, directOpenMs: 5_000 });
+	static TIMING = Object.freeze({ handshakeMs: 15_000, pingMs: 20_000, pongMs: 10_000, firstFrameMs: 15_000, backoffMinMs: 1_000, backoffMaxMs: 30_000, stableMs: 30_000, conflictMinMs: 15_000, conflictMaxMs: 300_000, maxSessionsPerLink: 16, kickAckMs: 2_000, maxDirect: 16, maxDirectPerIp: 4, directHelloMs: 3_000, directOpenMs: 5_000 });
 
 	start() {
 		if (!this.stopped) return;
@@ -97,9 +102,14 @@ export class RelayConnector {
 	}
 	stop() {
 		this.stopped = true;
-		this.unsubscribe?.();
-		this.unsubscribe = null;
+		this.releaseRevokeIfIdle();
 		for (const l of this.links) l.shutdown();
+	}
+	/** Relay shutdown must not revoke the revocation listener of surviving direct/logical sessions. */
+	releaseRevokeIfIdle() {
+		if (this.stopped && this.direct.size === 0 && this.liveSessions.size === 0) {
+			this.unsubscribe?.(); this.unsubscribe = null;
+		}
 	}
 	/**
 	 * 接过一条局域网直连的 WebSocket（已完成 HTTP 升级，见 ./ws-server.js）。
@@ -121,12 +131,12 @@ export class RelayConnector {
 	}
 	/** 所有在线会话所在的连接：各条中继 + 各条局域网直连。 */
 	allLinks() {
-		return [...this.links, ...this.direct];
+		return [...this.links, ...this.direct, { sessions: this.liveSessions }];
 	}
 	status() {
 		return this.links.map((l) => {
 			const all = [...l.sessions.values()];
-			return { url: l.url, state: l.state, since: l.since, lastError: l.lastError, phones: all.filter((s) => !s.standby && !s.bulk).length, standby: all.filter((s) => s.standby).length, bulk: all.filter((s) => s.bulk).length };
+			return { url: l.url, state: l.state, since: l.since, lastError: l.lastError, phones: all.filter((s) => !s.standby && !s.bulk && (!s.candidate || s.carrierFor?.current === s)).length, standby: all.filter((s) => s.standby).length, bulk: all.filter((s) => s.bulk).length };
 		});
 	}
 	/**
@@ -187,7 +197,11 @@ export class RelayConnector {
 
 	/** 设备被撤销：立刻踢掉它所有在线的会话（中继上的与局域网直连的）。 */
 	dropDevice(deviceId) {
-		for (const l of this.allLinks()) for (const s of [...l.sessions.values()]) if (s.device?.id === deviceId) s.kick("device revoked");
+		const found = [];
+		for (const l of this.allLinks()) for (const s of l.sessions.values()) if (s.device?.id === deviceId) found.push(s);
+		// Logical roots first: closing a carrier first would end its root as "reconnect" instead of "revoked".
+		found.sort((a, b) => Boolean(b.live) - Boolean(a.live));
+		for (const s of found) s.kick("device revoked");
 	}
 }
 
@@ -201,6 +215,10 @@ class RelayLink {
 		this.ws = null;
 		this.sessions = new Map();
 		this.attempt = 0;
+		/** When this link last became ready (0: not ready); a link that dies soon after does not earn a fresh backoff. */
+		this.readyAt = 0;
+		/** Closes in a row because another host with our identity took the room (4409), without a stable stretch between. */
+		this.conflicts = 0;
 		this.timers = new Set();
 		this.lastHeard = 0;
 		this.heardSincePing = true;
@@ -278,7 +296,9 @@ class RelayLink {
 				clearTimeout(this.handshakeTimer);
 				this.timers.delete(this.handshakeTimer);
 				this.#set("online");
-				this.attempt = 0;
+				// The backoff restarts only after a stable stretch (see #onClose): resetting it here made two hosts that
+				// share one identity replace each other every ~2 s for three days (2026-11-27, 147k connects).
+				this.readyAt = Date.now();
 				this.lastError = "";
 				this.#startPing();
 				return this.o.log(`relay: 已连上 ${this.url}`);
@@ -293,13 +313,13 @@ class RelayLink {
 				this.sessions.set(msg.c, new GuestSession(this, msg.c, { relaySignal: msg.m === "signal" }));
 				return;
 			case "guest-close":
-				this.sessions.get(msg.c)?.dispose("phone disconnected");
+				this.sessions.get(msg.c)?.transportClosed("phone disconnected");
 				this.pendingKicks.delete(msg.c);
 				if (this.closing !== null && this.pendingKicks.size === 0) this.#finishShutdown();
 				return;
 			case "answer":
 				// T-35: opaque to the relay and to this class; lib/phone-push.js opens it (or drops it).
-				if (typeof msg.d === "string" && msg.d.length <= 1400) for (const h of this.o.answerHandlers) try { h(msg.d); } catch { /* a listener's error stays there */ }
+				if (typeof msg.d === "string" && msg.d.length <= MAX_ANSWER_CHARS) for (const h of this.o.answerHandlers) try { h(msg.d); } catch { /* a listener's error stays there */ }
 				return;
 			case "pong":
 			case "error":
@@ -339,8 +359,26 @@ class RelayLink {
 		this.closing = null;
 		for (const t of this.timers) clearTimeout(t);
 		this.timers.clear();
-		for (const s of [...this.sessions.values()]) s.dispose();
+		for (const s of [...this.sessions.values()]) s.transportClosed();
 		const code = event?.code ?? 0;
+		const lived = this.readyAt ? Date.now() - this.readyAt : 0;
+		this.readyAt = 0;
+		if (lived >= this.o.timing.stableMs) {
+			this.attempt = 0;
+			this.conflicts = 0;
+		}
+		if (code === 4409) {
+			// Another host with the same relay identity (a second DSH profile, a copied state folder) replaced us.
+			// Replacing it back starts a fight both lose and drops every phone each time: give way, for longer each time.
+			this.lastError = "another DSH is using this computer's relay identity (4409)";
+			this.#set("offline");
+			const { conflictMinMs, conflictMaxMs } = this.o.timing;
+			const wait = Math.min(conflictMaxMs, conflictMinMs * 2 ** Math.min(this.conflicts, 10));
+			this.conflicts++;
+			this.o.log(`relay: ${this.url} 被另一个使用同一中继身份的 DSH 顶替（4409），${Math.round(wait / 1000)} 秒后再试；请检查是否同时开着两个 DSH 配置或复制过状态目录 / another DSH with the same relay identity took the room; retrying in ${Math.round(wait / 1000)} s`);
+			if (!this.o.stopped) this.after(wait / 2 + Math.random() * (wait / 2), () => this.connect());
+			return;
+		}
 		if (code === 4401) this.lastError = "relay rejected our identity (4401)";
 		else if (code && code !== 1000 && code !== 1005 && !this.lastError) this.lastError = `closed (${code})`;
 		this.#set("offline");
@@ -356,7 +394,7 @@ class RelayLink {
 	shutdown() {
 		for (const t of this.timers) clearTimeout(t);
 		this.timers.clear();
-		for (const s of [...this.sessions.values()]) s.dispose();
+		for (const s of [...this.sessions.values()]) s.transportClosed();
 		// T-62 fix: kicks still in flight (a revoked phone) must reach the relay before the room
 		// closes, or the phone sees 4503 "PC offline" instead of 4401 "revoked". Keep the socket
 		// until the relay confirms them (guest-close), for at most kickAckMs.
@@ -422,6 +460,12 @@ class GuestSession {
 		this.standby = false;
 		/** Bulk (handshake mode:"bulk", T-48): a side session for large transfers; replaces only an older bulk session. */
 		this.bulk = false;
+		this.candidate = false;
+		this.live = null;
+		this.carrierFor = null;
+		this.primaryActive = false;
+		/** A live root whose original connection is gone or being retired: nothing is sent for it there. */
+		this.retained = false;
 		/** 发给手机的二进制帧数（信令会话的预算：握手消息 2 也算一条）。 */
 		this.framesOut = 0;
 		this.timer = link.after(link.o.timing.firstFrameMs, () => {
@@ -433,22 +477,27 @@ class GuestSession {
 		try {
 			if (this.state === "handshake") return this.#handshake(bytes);
 			if (this.state === "closed") return;
-			const plain = this.cipherIn.decrypt(bytes); // 认证失败抛错
-			if (this.state === "await-first") {
-				this.state = "open";
-				clearTimeout(this.timer);
-				this.#replaceOlder();
-				if (this.signal) {
-					this.signalOpen = true;
-					this.link.o._emitSignal({ type: "open", ...this.#signalWho() });
-				}
-			}
-			this.mux.receive(plain);
+			if (this.live) return this.live.wire.base(bytes);
+			this.receivePlain(this.cipherIn.decrypt(bytes));
 		} catch (err) {
-			// The cause goes with "bad frame" (an exception in the handshake, e.g. saving the paired device failed),
-			// so the plugin log and, on the LAN, the phone can say what went wrong.
-			this.kick(err instanceof MuxError ? `protocol: ${err.message}` : `bad frame: ${err?.code ?? err?.name ?? "error"}${err?.message ? ` ${err.message}` : ""}`);
+			// A failed upgrade leg is a reason to reconnect, never "this phone is not paired".
+			this.kick(err instanceof MuxError ? `protocol: ${err.message}` : `bad frame: ${err?.code ?? err?.name ?? "error"}${err?.message ? ` ${err.message}` : ""}`, this.candidate || this.live?.current ? "busy" : "");
 		}
+	}
+	receivePlain(plain) {
+		if (this.state === "await-first") {
+			this.state = "open";
+			clearTimeout(this.timer);
+			if (this.candidate) this.timer = this.link.after(this.link.o.timing.firstFrameMs, () => {
+				if (!this.carrierFor) this.kick("candidate attachment timeout", "busy");
+			});
+			if (!this.live) this.#replaceOlder();
+			if (this.signal) {
+				this.signalOpen = true;
+				this.link.o._emitSignal({ type: "open", ...this.#signalWho() });
+			}
+		}
+		this.mux.receive(plain);
 	}
 
 	#handshake(bytes) {
@@ -471,22 +520,32 @@ class GuestSession {
 		this.signal = this.relaySignal || info.mode === "signal";
 		this.standby = !this.signal && info.mode === "standby";
 		this.bulk = !this.signal && info.mode === "bulk";
+		this.candidate = !this.signal && info.mode === "candidate";
+		if (this.candidate && info.liveUpgrade !== 1) return this.kick("candidate version required");
 		// 信令 / 待命 / bulk 连接只给已经配对的设备：配对码在这里不算数（配对走普通连接）
-		const result = devices.authorize(rs, this.signal || this.standby || this.bulk ? { ...info, otp: undefined } : info);
+		const result = devices.authorize(rs, { ...(this.signal || this.standby || this.bulk || this.candidate ? { ...info, otp: undefined } : info), viaRelay: this.link.url !== "lan" });
 		if (!result) return this.kick("unauthorized device"); // 不回应：别给陌生人任何东西
 		// 配对码有效、名单满了：码没作废。告诉手机原因（4433），电脑端日志里也写清楚。
 		if (result.refused === "full") return this.kick("设备已满：已配对的手机到了上限，配对码未作废", "full");
+		// The disk could not record the pairing (audit 2026-12-02): refuse like an unknown device, the code stays valid.
+		if (result.refused === "storage") return this.kick("配对未保存：电脑磁盘写入失败（空间不足或无权限），配对码未作废");
 		this.device = result.device;
-		const reply = this.noise.writeMessage2(enc.encode(JSON.stringify({ v: 1, ok: true, server: serverName, device: { id: result.device.id, name: result.device.name }, newlyPaired: result.newlyPaired })));
+		const liveId = info.liveUpgrade === 1 && !this.signal && !this.standby && !this.bulk;
+		const reply = this.noise.writeMessage2(enc.encode(JSON.stringify({ v: 1, ok: true, server: serverName, device: { id: result.device.id, name: result.device.name }, newlyPaired: result.newlyPaired,
+			...(liveId ? { liveUpgrade: { v: 1, candidate: this.candidate } } : {}) })));
 		this.cipherOut = reply.send;
 		this.cipherIn = reply.recv;
+		if (liveId && !this.candidate) this.live = new HostLiveUpgrade(this);
 		this.mux = this.signal
 			? // 信令会话不回放 HTTP（没有 onRequest：OPEN 一律被拒），只收 SIGNAL 帧
 				new MuxSession({ role: "server", send: (frame) => this.#sendPlain(frame), onSignal: (bytes) => this.#onSignal(bytes) })
 			: new MuxSession({
 					role: "server",
 					send: (frame) => this.#sendPlain(frame),
-					onRequest: (stream) => {
+					onSignal: liveId ? bytes => this.#onLiveControl(bytes) : undefined,
+					onCarrier: liveId ? bytes => this.carrierFor ? this.carrierFor.data(this, bytes) : this.kick("unbound carrier") : undefined,
+					onRequest: this.candidate ? undefined : (stream) => {
+						if (this.candidate) { stream.reset(RST.REFUSED); return; }
 						this.#promote();
 						return this.link.o.serve(stream, this.device);
 					},
@@ -500,7 +559,37 @@ class GuestSession {
 	#sendPlain(frame) {
 		if (this.state === "closed") return;
 		this.framesOut++;
-		this.link.send(concat(this.idBytes, this.cipherOut.encrypt(frame)));
+		if (this.live) this.live.wire.sendPlain(frame);
+		else this.sendCiphertext(this.cipherOut.encrypt(frame));
+	}
+	sendCiphertext(bytes) { this.link.send(concat(this.idBytes, bytes)); }
+	#onLiveControl(bytes) {
+		const msg = liveControl(bytes);
+		if (msg.op === "attach" && this.live && !this.primaryActive && !this.live.pending && !this.live.current && this.mux.streams.size === 0) {
+			// An initial-race connection that has not served HTTP can become a carrier without redialing.
+			this.live.close(); this.live = null; this.candidate = true;
+		}
+		if (this.live) return this.live.control(bytes);
+		if (!this.candidate || msg.op !== "attach" || this.carrierFor) throw new MuxError("unexpected candidate control");
+		for (const link of this.link.o.allLinks()) for (const root of link.sessions.values()) {
+			if (root.live?.id === msg.root) return root.live.attach(this, msg);
+		}
+		throw new MuxError("upgrade session missing");
+	}
+	retainLiveSession() {
+		this.retained = true;
+		this.link.sessions.delete(this.connId);
+		this.link.o.liveSessions.set(this.live.id, this);
+	}
+	retireBase() {
+		this.link.control({ t: "kick", c: this.connId, why: "replaced" });
+	}
+	transportClosed(reason = "transport closed") {
+		if (this.live?.current) {
+			this.retainLiveSession();
+			return;
+		}
+		this.dispose(reason);
 	}
 	#signalWho() {
 		const device = { id: this.device?.id, name: this.device?.name };
@@ -544,6 +633,7 @@ class GuestSession {
 	 * 一台手机同一时间只该有一条会话；旧的那条多半是切网络 / 切后台留下的死连接。
 	 */
 	#replaceOlder() {
+		if (this.candidate) return;
 		const id = this.device?.id;
 		if (!id) return;
 		// Standby: only an older standby of the same device is replaced (one per device); normal sessions stay.
@@ -552,16 +642,18 @@ class GuestSession {
 		for (const link of this.link.o.allLinks()) {
 			for (const other of [...link.sessions.values()]) {
 				// 信令连接与普通会话并存：一种只顶替同一种
-				if (other !== this && other.device?.id === id && other.signal === this.signal && other.standby === standby && other.bulk === this.bulk) other.kick("replaced by a newer connection from the same device", "replaced");
+				// A live root that has neither asked for anything nor been upgraded may still be a losing racer: leave it.
+				if (other !== this && !other.candidate && !(other.live && !other.primaryActive && !other.live.current) && other.device?.id === id && other.signal === this.signal && other.standby === standby && other.bulk === this.bulk) other.kick("replaced by a newer connection from the same device", "replaced");
 			}
 		}
 	}
 
-	/** First request on a standby session: it becomes a normal session and replaces the device's older normal sessions. */
+	/** First HTTP use activates a standby or provisional live root and replaces older active roots. */
 	#promote() {
-		if (!this.standby) return;
+		if (!this.standby && (!this.live || this.primaryActive)) return;
+		this.primaryActive = true;
 		this.standby = false;
-		this.link.o.log(`relay: 设备「${this.device.name}」的待命连接开始承载请求`);
+		this.link.o.log(`relay: 设备「${this.device.name}」开始承载请求`);
 		this.#replaceOlder();
 	}
 
@@ -576,15 +668,22 @@ class GuestSession {
 		// On the LAN (DirectLink) the reason goes into the close frame: the phone shows it, since DSH does not print
 		// the plugin's log. Never to the relay: its control protocol has no such field.
 		const detail = this.link instanceof DirectLink ? { detail: reason } : {};
-		if (this.link.control(why ? { t: "kick", c: this.connId, why, ...detail } : { t: "kick", c: this.connId, ...detail })) this.link.pendingKicks?.add(this.connId); // a DirectLink has none: nothing to acknowledge
-		this.dispose(reason);
+		// A retained root has no guest left on its link: the relay would never acknowledge a kick for it.
+		if (!this.retained && this.link.control(why ? { t: "kick", c: this.connId, why, ...detail } : { t: "kick", c: this.connId, ...detail })) this.link.pendingKicks?.add(this.connId); // a DirectLink has none: nothing to acknowledge
+		this.dispose(reason, why);
 	}
-	dispose(reason = "closed") {
+	/** `carrierWhy`: how this session's upgraded carriers are told ("" = 4401, only for kicks that mean it). */
+	dispose(reason = "closed", carrierWhy = "busy") {
 		if (this.state === "closed") return;
 		this.state = "closed";
+		const parent = this.carrierFor; this.carrierFor = null;
+		this.live?.close(carrierWhy);
+		if (this.live) this.link.o.liveSessions.delete(this.live.id);
+		this.link.o.releaseRevokeIfIdle();
 		clearTimeout(this.timer);
 		this.mux?.close("session closed");
 		this.link.sessions.delete(this.connId);
+		parent?.lost(this);
 		if (this.signalOpen) {
 			this.signalOpen = false;
 			this.link.o._emitSignal({ type: "close", ...this.#signalWho(), reason: String(reason) });
@@ -671,8 +770,9 @@ class DirectLink {
 		this.closed = true;
 		for (const t of this.timers) clearTimeout(t);
 		this.timers.clear();
-		this.session.dispose();
+		this.session.transportClosed();
 		this.o.direct.delete(this);
+		this.o.releaseRevokeIfIdle();
 		if (this.ws.readyState === 1) this.ws.close(1001, "going away");
 	}
 }

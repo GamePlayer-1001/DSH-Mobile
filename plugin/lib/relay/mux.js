@@ -15,12 +15,14 @@
  *   SIGNAL （streamId = 0，两个方向）P2P 信令（T-26）：payload = 一条 JSON
  *          `{"t":"sig","k":"offer"|"answer"|"ice"|"bye","sdp"?,"cand"?,"id"}`。只在信令连接上用
  *          （握手负载里 `mode:"signal"`）；收发两端都不处理的会话收到它按协议错误处理。
+ *   CARRIER（streamId = 0）：可协商的 live-upgrade-v1 通道，payload = 序号 + 原会话密文。
+ *          仅在已经绑定的候选连接上收发；控制消息使用原会话加密的 SIGNAL。
  *
  * 流控按流、按方向：初始窗口 256 KiB，接收方在**应用真正读走**之后才归还额度，所以慢速读者会
  * 反压发送方，一个 20 MB 的图片上传不会把心跳与 SSE 帧挤死，也不会无界占内存。
  */
 
-export const T = Object.freeze({ OPEN: 1, DATA: 2, END: 3, RST: 4, RESP: 5, WINDOW: 6, PING: 7, PONG: 8, SIGNAL: 9 });
+export const T = Object.freeze({ OPEN: 1, DATA: 2, END: 3, RST: 4, RESP: 5, WINDOW: 6, PING: 7, PONG: 8, SIGNAL: 9, CARRIER: 10 });
 export const MAX_FRAME_PAYLOAD = 16 * 1024;
 export const INITIAL_WINDOW = 256 * 1024;
 export const MAX_HEAD_BYTES = 16 * 1024;
@@ -212,13 +214,14 @@ export class MuxSession {
 	 * @param {{send:(b:Uint8Array)=>void, role:'client'|'server', onRequest?:(s:object)=>unknown,
 	 *          maxStreams?:number, window?:number}} opts
 	 */
-	constructor({ send, role, onRequest, onSignal, maxStreams = 32, window = INITIAL_WINDOW }) {
+	constructor({ send, role, onRequest, onSignal, onCarrier, maxStreams = 32, window = INITIAL_WINDOW }) {
 		if (role !== "client" && role !== "server") throw new Error("role");
 		this.send = send;
 		this.role = role;
 		this.onRequest = onRequest;
 		/** 收到 SIGNAL 帧时调用（参数是那一帧的原始 JSON 字节）；不设 = 这条会话不收信令。 */
 		this.onSignal = typeof onSignal === "function" ? onSignal : null;
+    this.onCarrier = typeof onCarrier === "function" ? onCarrier : null;
 		this.maxStreams = maxStreams;
 		this.window = window;
 		this.streams = new Map();
@@ -292,6 +295,10 @@ export class MuxSession {
 		if (this.closed) throw new MuxError("session closed", RST.CANCEL);
 		this._sendFrame(T.SIGNAL, 0, payload);
 	}
+  sendCarrier(payload) {
+    if (this.closed || !this.onCarrier || payload.length > 65500) throw new MuxError("carrier unavailable");
+    this._sendFrame(T.CARRIER, 0, payload);
+  }
 
 	/** 往对端发 PING，返回往返毫秒。 */
 	ping(timeoutMs = 10_000) {
@@ -336,6 +343,9 @@ export class MuxSession {
 			case T.SIGNAL:
 				if (!this.onSignal || streamId !== 0) throw new MuxError("unexpected SIGNAL");
 				return void this.onSignal(payload);
+      case T.CARRIER:
+        if (!this.onCarrier || streamId !== 0 || payload.length > 65500) throw new MuxError("unexpected CARRIER");
+        return void this.onCarrier(payload);
 			case T.OPEN:
 				return this.#onOpen(streamId, payload);
 			case T.RESP:

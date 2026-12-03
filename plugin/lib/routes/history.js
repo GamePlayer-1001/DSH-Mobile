@@ -195,7 +195,7 @@ export async function handleHistoryRoutes(deps, req, res, url, rest, method, mis
 			...(degraded ? { degraded: true, historyMode: "current-surface" } : {}),
 			after: events.length ? events[events.length - 1].seq : 0,
 			hasMore,
-			events: events.map(summarizeEvent),
+			events: events.map(event => summarizeEvent(event, { compactTools: url.searchParams.get("compact") === "tools-v1" })),
 		});
 		return;
 	}

@@ -10,14 +10,16 @@ import { receiptExpired } from "../api-helpers.js";
 import { firstRootAgent } from "../host-compat.js";
 import { guardRes, requireGet, requirePost, sendJson } from "../http-util.js";
 import { rpcError } from "../rpc-adapter.js";
-import { sniffImageType } from "../timeline.js";
+import { MAX_MESSAGE_CHARS } from "../phone-push.js";
+import { markWristMessage, sniffImageType } from "../timeline.js";
+import { claimWrist } from "../wrist-reply.js";
 import { NOT_HANDLED } from "./route-groups.js";
 
 export async function handleSendRoutes(deps, req, res, url, rest, method, miss) {
 	const {
 		DROP_RESPONSE_HOOK, RECEIPT_TTL, apiRpc, broadcastQueue, ctx, error, failureDetail, heldContentOf, heldOf,
 		heldQueue, persistHeld, persistReceipts, promptImage, pruneReceipts, queueRowsOf, readJson, receiptKeyOf,
-		resumeDormantAgent, sendReceipts,
+		resumeDormantAgent, sendReceipts, wristSeen, answerWristQuestion = () => false,
 	} = deps;
 	if (rest === "/send") {
 		if (requirePost(method, res)) return;
@@ -59,6 +61,10 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 		// 瞬间自动认领执行，移动端用户不想要）——改为插件侧持存：dock 行可删除/编辑/插队，
 		// agent 真正空闲（整个任务结束）后按序自动释放。空闲/无 agent 时仍走内核 followup。
 		const steer = body?.mode === "steer";
+		// T-107: a reply typed or dictated on a watch / notification while the app is alive (live link, LAN too).
+		// Text only, at most MAX_MESSAGE_CHARS, marked "from watch" in the timeline. Absent = unchanged.
+		const wrist = body?.via === "wrist";
+		if (wrist && (images.length > 0 || text.trim() === "" || [...text].length > MAX_MESSAGE_CHARS)) return error(res, 400, "bad-request", "wrist reply");
 		const agents = ctx.get("agents");
 		if (!agents) return error(res, 503, "agents-unavailable");
 		const sessionId = typeof body?.sessionId === "string" && body.sessionId ? body.sessionId : undefined;
@@ -97,10 +103,15 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 			sendReceipts.set(receiptKey, { status: "in-progress", result: null, at: Date.now() });
 			persistReceipts();
 		}
+		// T-107 review: the same reply may already have come in as the sealed relay answer (the phone falls back to
+		// it when this request is slow). One id set for both paths: the session gets the text once.
+		const wristId = wrist && requestId && wristSeen ? requestId : null;
+		const wristRepeat = wristId !== null && !(await claimWrist(wristSeen, wristId)); // waits while the relay copy is in flight
 		// v3.0.0(热修 05)：统一收口——回执落盘后回包；DROP_RESPONSE_HOOK 时销毁连接（模拟回程断开，用于测试/真机验证）。
 		// v3.1.5：休眠会话配置折叠回退默认时（seeded 缺陷且配置事件不可恢复），
 		// 在所有成功/失败响应上显式附带 configDegraded，由 App 提示"配置已回退默认"。
 		const finalize = (res, status, resultBody) => {
+			if (wristId !== null && !wristRepeat) { if (status >= 400) wristSeen.release(wristId); else wristSeen.done?.(wristId); } // not delivered: the relay may
 			if (receiptKey) {
 				sendReceipts.delete(receiptKey);
 				sendReceipts.set(receiptKey, { status: status >= 400 ? "error" : "done", result: resultBody, at: Date.now() });
@@ -114,6 +125,8 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 			}
 			sendJson(res, status, configDegraded ? { ...resultBody, configDegraded: true } : resultBody);
 		};
+		if (wristRepeat) return finalize(res, 200, { ok: true, agentId: target.id, mode: "duplicate", note: "wrist-already-delivered" });
+		if (wrist && sessionId && answerWristQuestion(sessionId, text)) return finalize(res, 200, { ok: true, accepted: true, agentId: target.id, mode: "answer" });
 		// v3.0.0 图像链路：与 PC 端完全同 wire——{type:'image', mediaType, data, name?}
 		// 送给内核 session.prompt（内核做限额/降采样/附件落盘）；纯文本仍走 followup（零回归）。
 		const content = text.trim() !== ""
@@ -128,7 +141,8 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 		// 消息构造放进自己的 catch，用 finalize 把回执落成 error，重试才能拿到真实结果。
 		let message;
 		try {
-			message = createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } });
+			message = createUserMessage({ content: [{ type: "text", text }], source: wrist ? { kind: "user", via: "wrist" } : { kind: "user" } });
+			if (wrist) markWristMessage(message.id);
 		} catch (err) {
 			ctx.logger.warn(`mobile-remote: /send 消息体构造失败：${failureDetail(err)}`);
 			finalize(res, 500, { error: "send-failed", detail: failureDetail(err) });
@@ -150,7 +164,7 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 				// 运行中 + 排队（或空闲降级前的插队）：持存，任务结束才释放
 				const heldEntry = hasImages
 					? { id: message.id, text, images, at: Date.now() }
-					: { id: message.id, text, at: Date.now() };
+					: { id: message.id, text, at: Date.now(), ...(wrist ? { via: "wrist" } : {}) };
 				heldQueue.set(target.id, [...heldOf(target.id), heldEntry]);
 				persistHeld();
 				broadcastQueue(target.id);
@@ -220,6 +234,7 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 		const sessionId = url.searchParams.get("sessionId");
 		const attachmentId = url.searchParams.get("attachmentId");
 		if (!sessionId || !attachmentId) return error(res, 400, "bad-request", "sessionId/attachmentId required");
+		if (sessionId.startsWith("acp:") && deps.agentHub?.enabled) return deps.agentHub.attachment(req, res, sessionId, attachmentId); // R5 Agent Hub (T-90)
 		try {
 			const value = await apiRpc("session.attachment", { sessionId, attachmentId }, 30_000);
 			const ref = value?.attachment;

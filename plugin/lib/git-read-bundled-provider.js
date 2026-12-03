@@ -3,6 +3,7 @@ import { realpath, open, lstat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { isProtectedFile, isProtectedPath, isStillAt } from "./protected-paths.js";
+import { FILTER_CONFIG_RE, GIT_SAFE_ARGS, filterOverrides, gitEnvOverlay, resolveGit } from "./git-safe.js";
 
 const UNTRACKED_PREVIEW_MAX = 512 * 1024;
 const SIGNATURE_SAMPLE_BYTES = 4096;
@@ -90,44 +91,18 @@ export function createBundledGitReadProvider(ctx) {
 		root = await assertWorkspace(root);
 		const executor = subprocess();
 		if (!executor?.spawn) throw gitError("git-provider-unavailable", 503);
-		const noHooksPath = process.platform === "win32" ? "NUL" : "/dev/null";
-		let filterOverrides = [];
+		// Shared with the result card (lib/git-safe.js): absolute `git` (never one inside the repository), no fsmonitor,
+		// no hooks, filters blanked and not required, every ambient GIT_* removed.
+		const git = resolveGit();
+		if (!git) throw gitError("git-provider-unavailable", 503);
+		let filterArgs = [];
 		if (disableFilters) {
-			const names = await run(root, ["config", "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process)$"], false, true);
-			filterOverrides = names.split("\0").filter(Boolean).flatMap((name) => ["-c", `${name}=`]);
+			filterArgs = filterOverrides(await run(root, ["config", "--null", "--name-only", "--get-regexp", FILTER_CONFIG_RE], false, true));
 		}
 		const child = executor.spawn({
-			argv: [
-				process.platform === "win32" ? "git.exe" : "git",
-				"-c", "core.fsmonitor=false",
-				"-c", `core.hooksPath=${noHooksPath}`,
-				...filterOverrides,
-				"-C", root,
-				"--no-optional-locks",
-				...args,
-			],
+			argv: [git, ...GIT_SAFE_ARGS, ...filterArgs, "-C", root, ...args],
 			cwd: root,
-			// Prevent ambient Git repository/config overrides from redirecting a
-			// session-authorized read. Undefined values are seam tombstones.
-			env: {
-				GIT_TERMINAL_PROMPT: "0",
-				GCM_INTERACTIVE: "never",
-				GIT_DIR: undefined,
-				GIT_WORK_TREE: undefined,
-				GIT_INDEX_FILE: undefined,
-				GIT_COMMON_DIR: undefined,
-				GIT_OBJECT_DIRECTORY: undefined,
-				GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
-				GIT_CONFIG: undefined,
-				GIT_CONFIG_PARAMETERS: undefined,
-				GIT_CONFIG_COUNT: "0",
-				// Trace destinations open files even for otherwise read-only Git commands.
-				...Object.fromEntries(Object.keys(process.env).filter((key) => /^GIT_TRACE(?:2)?(?:_|$)/.test(key)).map((key) => [key, undefined])),
-				GIT_TRACE: undefined,
-				GIT_TRACE2: undefined,
-				GIT_TRACE2_EVENT: undefined,
-				GIT_TRACE2_PERF: undefined,
-			},
+			env: gitEnvOverlay(),
 			stdio: { stdin: "ignore", stdout: { maxBytes: 8 * 1024 * 1024 }, stderr: { maxBytes: 1024 * 1024 } },
 			graceMs: 10_000,
 		});

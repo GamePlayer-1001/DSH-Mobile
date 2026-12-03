@@ -308,7 +308,26 @@ function purgeArchive(archiveFile, ids) {
   }
   const tmp = `${archiveFile}.tmp`;
   writeFileSync(tmp, kept.length > 0 ? `${kept.join("\n")}\n` : "", { mode: 0o600 });
-  renameSync(tmp, archiveFile);
+  renameWithRetry(tmp, archiveFile);
+}
+
+/**
+ * Windows: renaming over a file that antivirus or an indexer has open fails with EPERM/EBUSY/EACCES for a moment (T-83).
+ * Try again a few times (about 0.5 s in all) before giving up; other errors and other platforms throw at once.
+ */
+export function renameWithRetry(from, to, { rename = renameSync, tries = 8, waitMs = 60, platform = process.platform, sleep = sleepSync } = {}) {
+  for (let i = 1; ; i++) {
+    try {
+      return rename(from, to);
+    } catch (err) {
+      if (platform !== "win32" || i >= tries || !["EPERM", "EBUSY", "EACCES"].includes(err?.code)) throw err;
+      sleep(waitMs * i);
+    }
+  }
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 // ── 记忆库 ────────────────────────────────────────────────────────────────

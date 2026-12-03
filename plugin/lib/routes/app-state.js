@@ -1,5 +1,5 @@
 /**
- * HTTP routes: bootstrap, phone action results, Live Activity tokens, push registration, persona, presence, reminders, memory, assistant mode.
+ * HTTP routes: bootstrap, phone action results, Live Activity tokens, push registration, keep-awake, persona, presence, reminders, memory, assistant mode.
  *
  * Moved verbatim out of handleApi in lib/index.js (T-53). `deps` is the plugin's live state (see
  * routeDeps in lib/index.js). A request that is not one of these sets miss.now and returns NOT_HANDLED, so
@@ -15,13 +15,14 @@ import { NOT_HANDLED } from "./route-groups.js";
 export async function handleAppStateRoutes(deps, req, res, url, rest, method, miss) {
 	const {
 		agentSessionId, assistantPrefs, authEnabled, basePath, config, ctx, error, handleMemory, handlePersona,
-		handleReminders, ipv4Addresses, lanNoiseUrls, lanPort, liveActivity, noteUserActivity, phoneActions, phonePush, pluginVersion,
-		privateFirst, proactive, proactiveIdleMs, readJson, sessionTitleOf, shortSessionId,
+		handleReminders, ipv4Addresses, keepAwake, lanNoiseUrls, lanPort, liveActivity, noteUserActivity, optionalFeatures, phoneActions, phonePush, screenControl, pluginVersion,
+		privateFirst, proactive, proactiveIdleMs, readJson, sessionTitleOf, shortSessionId, isComputerDevice,
 	} = deps;
 	if (rest === "/bootstrap") {
 		if (requireGet(method, res)) return;
-		const agents = ctx.get("agents");
-		const sessions = ctx.get("sessions");
+		const computer = isComputerDevice(req); // D23: a computer learns no session, title or folder
+		const agents = computer ? null : ctx.get("agents");
+		const sessions = computer ? null : ctx.get("sessions");
 		// 附标题（sessionTitleOf，空则兜底短码），供悬浮球/客户端"运行中会话"直接展示标题而非 session id
 		const agentList = agents
 			? agents.list().map((agent) => {
@@ -53,7 +54,7 @@ export async function handleAppStateRoutes(deps, req, res, url, rest, method, mi
 			server: { port: ctx.webServer.port, urls, path: basePath },
 			plugin: { name: "dsh-mobile-remote", version: pluginVersion() },
 			// T-61: protocol range, optional features and the oldest app it works with.
-			...protocolInfo(phoneActions.features()),
+			...protocolInfo(optionalFeatures ? optionalFeatures() : phoneActions.features()),
 			capabilities: {
 				eventTimeline: EVENT_TIMELINE_CAPABILITIES,
 				// 宿主是否**真的**挂了 `turnOutline` 投影单元、且观察接口可用，决定声明是
@@ -64,6 +65,8 @@ export async function handleAppStateRoutes(deps, req, res, url, rest, method, mi
 				// T-25：局域网加密通道。有这一项 = 手机可以在这些地址上走 Noise，不再在局域网上发口令。
 				// （T-61 的特性列表里对应 "lan-noise"。）
 				...(lanNoiseUrls().length > 0 ? { lanNoise: { version: 1, urls: lanNoiseUrls() } } : {}),
+				// T-106: is the computer held awake for a running task, and did the system refuse.
+				keepAwake: keepAwake.status(),
 				// v3.2.4（issue #55）：手机端待办等待上限（仅供显示剩余时间，结算仍以服务端为准）。
 				hold: {
 					version: 1,
@@ -71,13 +74,35 @@ export async function handleAppStateRoutes(deps, req, res, url, rest, method, mi
 					offlineMs: Math.max(0, Number(config.offlineHoldMs ?? 300_000) || 0),
 				},
 			},
+			// Drawer v2: what the Agent Hub runs with (not the saved-but-not-restarted choice). Absent on
+			// older plugins, so the app can tell "Hub off" from "plugin too old". Old apps ignore it.
+			agentHub: { enabled: deps.agentHub?.enabled === true, roundtable: deps.agentHub?.discussionEnabled === true },
 			agents: agentList,
 			sessions: sessionList,
 		});
 		return;
 	}
 
+	// T-106: the "keep the computer awake while a task runs" switch, from the phone's per-computer settings.
+	if (rest === "/keep-awake") {
+		if (method !== "GET") {
+			if (requirePost(method, res)) return;
+			const body = await readJson(req, res);
+			if (body === undefined) return;
+			if (typeof body?.enabled !== "boolean") return error(res, 400, "bad-request", "enabled must be true or false");
+			try {
+				keepAwake.setEnabled(body.enabled);
+			} catch (err) {
+				ctx.logger.warn?.(`mobile-remote: keep-awake setting not saved: ${err?.message ?? err}`);
+				return error(res, 500, "keep-awake-save-failed");
+			}
+		}
+		sendJson(res, 200, { ok: true, ...keepAwake.status() });
+		return;
+	}
+
 	if (rest === "/phone-action-result" && await phoneActions.handle(req, res, method)) return; // T-41
+	if (rest === "/screen-action-result" && screenControl && await screenControl.handle(req, res, method)) return; // T-99
 	if (rest === "/live-activity/token" && await liveActivity.handle(req, res, method)) return; // T-36: Live Activity push token
 	if (rest === "/push/register" && await phonePush.handle(req, res, method)) return; // T-42: push token + end-to-end key
 	// Persona cards (T-31): list, import (the app gates import on its entitlement), delete.

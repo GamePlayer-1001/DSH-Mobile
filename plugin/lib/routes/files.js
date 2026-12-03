@@ -5,7 +5,7 @@
  * routeDeps in lib/index.js). A request that is not one of these sets miss.now and returns NOT_HANDLED, so
  * handleApi goes on (see runRouteGroups in ./route-groups.js).
  */
-import { closeSync, constants as fsConstants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, statSync } from "node:fs";
+import { closeSync, constants as fsConstants, createReadStream, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, statSync, writeSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { basename, join, resolve, sep } from "node:path";
 import { fileMimeOf, ifNoneMatch, normalizeServerPath, parseByteRange, requestHeaderText } from "../api-helpers.js";
@@ -13,10 +13,151 @@ import { guardRes, requireGet, sendJson } from "../http-util.js";
 import { isProtectedFile, isProtectedPath, isStillAt, realPathOf, removeCreatedEntry } from "../protected-paths.js";
 import { NOT_HANDLED } from "./route-groups.js";
 import { DIGEST_HEADER, fileSha256 } from "../file-digest.js";
+import { handleResumableUpload } from "../resumable-upload.js";
+
+/** Replace a file's content through an already-checked descriptor (legacy upload). */
+function writeFdFully(fd, buf) {
+  ftruncateSync(fd, 0);
+  let offset = 0;
+  while (offset < buf.length) offset += writeSync(fd, buf, offset, buf.length - offset, offset);
+}
+
+/** Serve an authorized regular file from the checked descriptor; authorization may expire while hashing. */
+export async function serveFileDownload({ error, protectedPathError, failureDetail, maxBytes = Infinity }, req, res, target, method, authorized = () => true) {
+	if (isProtectedPath(target)) return protectedPathError(res);
+	// T-62 fix: open first, then check what was opened (fstat of the descriptor), then serve
+	// from that descriptor. A hard link or /dev/fd/N to a protected file is refused, and the
+	// file cannot be swapped between the check and the read.
+	// A-07: O_NONBLOCK, so a FIFO with no writer can't block the host's only JS thread (it is then
+	// refused as not-a-file below); regular files ignore the flag.
+	let fd;
+	try {
+		fd = openSync(target, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+	} catch (err) {
+		return error(res, 404, "file-not-found", failureDetail(err));
+	}
+	let fdOwned = true;
+	const closeFd = () => {
+		if (!fdOwned) return;
+		fdOwned = false;
+		try {
+			closeSync(fd);
+		} catch {
+			/* already closed */
+		}
+	};
+	try {
+		const st = fstatSync(fd);
+		if (isProtectedFile(st)) {
+			closeFd();
+			return protectedPathError(res);
+		}
+		if (!st.isFile()) {
+			closeFd();
+			return error(res, 400, "not-a-file", "path is not a file");
+		}
+		if (st.size > maxBytes) {
+			closeFd();
+			return error(res, 413, "file-too-large");
+		}
+		// A-08: the name must still lead to this same file, outside the DSH home (a swapped symlink fails this).
+		if (!isStillAt(target, st) || !authorized()) {
+			closeFd();
+			return isProtectedPath(target) ? protectedPathError(res) : error(res, 409, "file-changed", "the file changed while it was being opened; try again");
+		}
+		const name = basename(target);
+		// ETag 由「大小 + mtime」组成：文件被改写就变，够用且不用读内容。
+		const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+		const lastModified = new Date(st.mtimeMs).toUTCString();
+		guardRes(res);
+		if (ifNoneMatch(req, etag)) {
+			closeFd();
+			res.writeHead(304, { etag, "cache-control": "no-store", connection: "close" });
+			res.end();
+			return;
+		}
+		const range = parseByteRange(requestHeaderText(req, "range"), st.size);
+		if (range && range.invalid) {
+			closeFd();
+			res.writeHead(416, {
+				"accept-ranges": "bytes",
+				"content-range": `bytes */${st.size}`,
+				"content-length": "0",
+				etag,
+				"cache-control": "no-store",
+				connection: "close",
+			});
+			res.end();
+			return;
+		}
+		const start = range ? range.start : 0;
+		const end = range ? range.end : st.size - 1;
+		const length = st.size === 0 ? 0 : end - start + 1;
+		// D.1 #2: the whole file's SHA-256 (also on a Range response), so the phone can check what it saved.
+		const digest =
+			method === "HEAD"
+				? null
+				: await fileSha256(fd, { path: target, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, dev: st.dev });
+		// T-83: the phone may have gone while the file was hashed; its "close" already fired, so nobody would
+		// destroy the stream below and the descriptor would stay open (on Windows the file stays locked).
+		if (res.destroyed || res.writableEnded || req.destroyed) {
+			closeFd();
+			return;
+		}
+		if (!authorized()) {
+			closeFd();
+			return error(res, 403, "file-not-authorized");
+		}
+		const headers = {
+			"content-type": fileMimeOf(name),
+			"content-length": String(length),
+			"content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+			"cache-control": "no-store",
+			"accept-ranges": "bytes",
+			etag,
+			"last-modified": lastModified,
+			// v3.1.5+39：取完即断（半关连接复用会让手机侧等满超时）
+			connection: "close",
+			...(range ? { "content-range": `bytes ${start}-${end}/${st.size}` } : {}),
+			...(digest ? { [DIGEST_HEADER]: digest } : {}),
+		};
+		res.writeHead(range ? 206 : 200, headers);
+		if (method === "HEAD" || st.size === 0) {
+			closeFd();
+			res.end();
+			return;
+		}
+		fdOwned = false; // the stream owns and closes it now
+		const source = createReadStream(null, { fd, start, end, autoClose: true });
+		// 客户端取消/断开时销毁文件流，避免 fd 泄漏。
+		res.on("close", () => {
+			try {
+				source.destroy();
+			} catch {
+				// 已销毁
+			}
+		});
+		source.on("error", () => {
+			try {
+				res.destroy();
+			} catch {
+				// 已销毁
+			}
+		});
+		source.pipe(res);
+	} catch (err) {
+		closeFd();
+		return error(res, 404, "file-not-found", failureDetail(err)); // v3.1.5 S7：不再回主机绝对路径（含进程 cwd）
+	}
+}
 
 export async function handleFilesRoutes(deps, req, res, url, rest, method, miss) {
+  if (rest === "/files/uploads" || rest.startsWith("/files/uploads/")) {
+    await handleResumableUpload(deps, req, res, url, rest, method);
+    return;
+  }
 	const {
-		ctx, error, failureDetail, name, protectedPathError, readJson, writeFdFully,
+		ctx, error, failureDetail, name, protectedPathError, readJson,
 	} = deps;
 	// ── 工作区与目录浏览（移动端新建会话选工作目录） ──
 	if (rest === "/workspaces") {
@@ -132,124 +273,7 @@ export async function handleFilesRoutes(deps, req, res, url, rest, method, miss)
 		const path = url.searchParams.get("path");
 		if (!path || path === "") return error(res, 400, "bad-request", "missing path");
 		const target = resolve(normalizeServerPath(path));
-		if (isProtectedPath(target)) return protectedPathError(res);
-		// T-62 fix: open first, then check what was opened (fstat of the descriptor), then serve
-		// from that descriptor. A hard link or /dev/fd/N to a protected file is refused, and the
-		// file cannot be swapped between the check and the read.
-		// A-07: O_NONBLOCK, so a FIFO with no writer can't block the host's only JS thread (it is then
-		// refused as not-a-file below); regular files ignore the flag.
-		let fd;
-		try {
-			fd = openSync(target, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
-		} catch (err) {
-			return error(res, 404, "file-not-found", failureDetail(err));
-		}
-		let fdOwned = true;
-		const closeFd = () => {
-			if (!fdOwned) return;
-			fdOwned = false;
-			try {
-				closeSync(fd);
-			} catch {
-				/* already closed */
-			}
-		};
-		try {
-			const st = fstatSync(fd);
-			if (isProtectedFile(st)) {
-				closeFd();
-				return protectedPathError(res);
-			}
-			if (!st.isFile()) {
-				closeFd();
-				return error(res, 400, "not-a-file", "path is not a file");
-			}
-			// A-08: the name must still lead to this same file, outside the DSH home (a swapped symlink fails this).
-			if (!isStillAt(target, st)) {
-				closeFd();
-				return isProtectedPath(target) ? protectedPathError(res) : error(res, 409, "file-changed", "the file changed while it was being opened; try again");
-			}
-			const name = basename(target);
-			// ETag 由「大小 + mtime」组成：文件被改写就变，够用且不用读内容。
-			const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
-			const lastModified = new Date(st.mtimeMs).toUTCString();
-			guardRes(res);
-			if (ifNoneMatch(req, etag)) {
-				closeFd();
-				res.writeHead(304, { etag, "cache-control": "no-store", connection: "close" });
-				res.end();
-				return;
-			}
-			const range = parseByteRange(requestHeaderText(req, "range"), st.size);
-			if (range && range.invalid) {
-				closeFd();
-				res.writeHead(416, {
-					"accept-ranges": "bytes",
-					"content-range": `bytes */${st.size}`,
-					"content-length": "0",
-					etag,
-					"cache-control": "no-store",
-					connection: "close",
-				});
-				res.end();
-				return;
-			}
-			const start = range ? range.start : 0;
-			const end = range ? range.end : st.size - 1;
-			const length = st.size === 0 ? 0 : end - start + 1;
-			// D.1 #2: the whole file's SHA-256 (also on a Range response), so the phone can check what it saved.
-			const digest =
-				method === "HEAD"
-					? null
-					: await fileSha256(fd, { path: target, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, dev: st.dev });
-			// T-83: the phone may have gone while the file was hashed; its "close" already fired, so nobody would
-			// destroy the stream below and the descriptor would stay open (on Windows the file stays locked).
-			if (res.destroyed || res.writableEnded || req.destroyed) {
-				closeFd();
-				return;
-			}
-			const headers = {
-				"content-type": fileMimeOf(name),
-				"content-length": String(length),
-				"content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
-				"cache-control": "no-store",
-				"accept-ranges": "bytes",
-				etag,
-				"last-modified": lastModified,
-				// v3.1.5+39：取完即断（半关连接复用会让手机侧等满超时）
-				connection: "close",
-				...(range ? { "content-range": `bytes ${start}-${end}/${st.size}` } : {}),
-				...(digest ? { [DIGEST_HEADER]: digest } : {}),
-			};
-			res.writeHead(range ? 206 : 200, headers);
-			if (method === "HEAD" || st.size === 0) {
-				closeFd();
-				res.end();
-				return;
-			}
-			fdOwned = false; // the stream owns and closes it now
-			const source = createReadStream(null, { fd, start, end, autoClose: true });
-			// 客户端取消/断开时销毁文件流，避免 fd 泄漏。
-			res.on("close", () => {
-				try {
-					source.destroy();
-				} catch {
-					// 已销毁
-				}
-			});
-			source.on("error", () => {
-				try {
-					res.destroy();
-				} catch {
-					// 已销毁
-				}
-			});
-			source.pipe(res);
-		} catch (err) {
-			closeFd();
-			return error(res, 404, "file-not-found", failureDetail(err)); // v3.1.5 S7：不再回主机绝对路径（含进程 cwd）
-		}
-		return;
+		return serveFileDownload(deps, req, res, target, method);
 	}
 	if (rest === "/files/upload" && method === "POST") {
 		// { sessionId?, name, data(base64) } → 写入目标会话工作目录（无 sessionId 时写工作区根）

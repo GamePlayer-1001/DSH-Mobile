@@ -220,6 +220,7 @@ export function allProtectedIds(roots = protectedRoots(), limit = FULL_WALK_LIMI
  */
 export function isProtectedFile(st, ids) {
 	if (!st) return false;
+	if (ids === null) return true; // a walk that hit its limit (allProtectedIds): can't tell, so protected (audit F6)
 	const id = idOf(st);
 	if ((ids ?? protectedFileIds()).has(id)) return true;
 	if (ids === undefined && st.nlink > 1 && !st.isDirectory()) {

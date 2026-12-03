@@ -21,7 +21,6 @@
 import { sendError, sendJson } from "./http-util.js";
 
 /** Feature name in /bootstrap `features` (the app's PluginFeature.agentTeam). */
-export const AGENT_TEAM_FEATURE = "agent-team";
 
 const MAX_TASKS = 256; // the host's default maxTasks
 const TEXT_MAX = 4000;

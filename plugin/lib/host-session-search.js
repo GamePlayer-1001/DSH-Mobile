@@ -20,7 +20,6 @@
 import { sendError, sendJson } from "./http-util.js";
 
 /** Feature name in /bootstrap `features` (the app's PluginFeature.sessionSearch). */
-export const SESSION_SEARCH_FEATURE = "session-search";
 
 export const MAX_QUERY = 200;
 export const MAX_LIMIT = 30;

@@ -13,16 +13,19 @@
  * tag 16), AAD "dsh-push-v1". The phone side and the test vector are in the shared protocol note
  * (docs: relay/cloudflare/OPERATIONS.md §13).
  *
- * Inert until configured: without `phonePush.endpoint` (or, as a fallback, `liveActivityPush.endpoint`) nothing
- * leaves the computer; the Worker answers 503 until the owner adds the APNs key / FCM service account.
+ * Through https://dsh.claud.ing unless configured otherwise (notifyEndpoint in config.js: `phonePush.endpoint`,
+ * else `liveActivityPush.endpoint`; "" = off). Nothing leaves the computer before a phone has registered a push
+ * token; the Worker answers 503 while it has no APNs key / FCM service account.
  * Phones without Google services never register (no FCM token) and keep the PC-side channels (T-64).
  *
  * Tokens, keys and notification text are user data: never logged. Logs carry counts and outcomes only.
  */
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { notifyEndpoint } from "./config.js";
 import { readBody, sendError, sendJson } from "./http-util.js";
+import { trimTrailingSlashes } from "./trim-slashes.js";
 
 export const PUSH_AAD = "dsh-push-v1";
 export const ANSWER_AAD = "dsh-push-answer-v1|";
@@ -31,7 +34,24 @@ export const MAX_REGISTRATIONS = 8;
 export const ANSWER_MAX_AGE_MS = 10 * 60_000;
 /** The notification plaintext stays under this, so the sealed box fits the Worker's 3000 characters. */
 export const MAX_PLAINTEXT_BYTES = 2048;
+/**
+ * T-107: a wrist / lock-screen text reply (`type:"message"`) is at most this many characters. The phone also caps
+ * its UTF-8 at MAX_MESSAGE_BYTES, which holds 500 four-byte code points, so it never cuts a reply shorter than 500
+ * characters (audit F1); the relay's ANSWER_MAX_CHARS (relay/hub.js) takes the sealed box of the worst case.
+ */
+export const MAX_MESSAGE_CHARS = 500;
+export const MAX_MESSAGE_BYTES = 2000;
+/** Kinds whose notification may carry a text reply (T-107), for phones that registered `wrist: true`. */
+const REPLY_KINDS = new Set(["needs-you", "done"]);
 const FILE = "push-registrations.json";
+/**
+ * Audit F3: answers already used, kept across plugin restarts so a box cannot be replayed after one. Only a hash of
+ * `keyId:type:id` and the time are written (no text, no session or approval id), and only while the answer could
+ * still be accepted (its age limit plus the 2 minutes of allowed clock skew).
+ */
+const SEEN_FILE = "push-answers-seen.json";
+const SEEN_KEEP_MS = ANSWER_MAX_AGE_MS + 120_000;
+const MAX_SEEN = 2048;
 
 const KEY_ID_RE = /^[0-9a-f]{16}$/;
 const APNS_TOKEN_RE = /^[0-9a-f]{64,200}$/;
@@ -60,7 +80,7 @@ export function seal(key, keyIdHex, plaintext, aad = PUSH_AAD, nonce = randomByt
 
 /** The keyId (hex) a box names, or null. */
 export function boxKeyId(box) {
-	if (typeof box !== "string" || !/^[A-Za-z0-9_-]{48,4000}$/.test(box)) return null;
+	if (typeof box !== "string" || !/^[A-Za-z0-9_-]{48,4800}$/.test(box)) return null;
 	const raw = b64u.dec(box);
 	return raw.length >= 36 ? raw.subarray(0, 8).toString("hex") : null;
 }
@@ -96,7 +116,10 @@ export function checkRegistration(body) {
 	}
 	if (!key || key.length !== 32) return { ok: false, error: "invalid-key" };
 	const environment = platform === "apns" ? (body.environment === "sandbox" ? "sandbox" : "production") : null;
-	return { ok: true, reg: { keyId: body.keyId, key: key.toString("base64"), platform, token: body.token, environment } };
+	const reg = { keyId: body.keyId, key: key.toString("base64"), platform, token: body.token, environment };
+	// T-107: the phone has wrist / text replies on (app switch `feature.wearables`). Absent = 3.5.x behaviour.
+	if (body.wrist === true) reg.wrist = true;
+	return { ok: true, reg };
 }
 
 /**
@@ -120,10 +143,23 @@ export function buildPlaintext({ kind, title, body, pc, sid, ask, reply, at }) {
 	return text;
 }
 
-/** `{ endpoint, url }` for the Worker, or null while not configured (https only). */
+/**
+ * T-107: a text reply's fields, `{ sid, text }`, or null. `{v:1, type:"message", id, sid, text, at}`: `id` is the
+ * phone's random message id (replay key), `sid` the session, `text` 1–MAX_MESSAGE_CHARS characters after trimming.
+ */
+export function checkMessage(a) {
+	const sid = typeof a?.sid === "string" ? a.sid : "";
+	if (sid === "" || sid.length > 200) return null;
+	if (typeof a.text !== "string") return null;
+	const text = clean(a.text, 4000);
+	if (text === "" || [...text].length > MAX_MESSAGE_CHARS) return null;
+	return { sid, text };
+}
+
+/** The Worker's base URL for notifications, or null while off (https only). */
 export function workerEndpoint(config) {
-	const raw = config?.phonePush?.endpoint || config?.liveActivityPush?.endpoint || "";
-	return typeof raw === "string" && /^https:\/\/[^/\s]+/.test(raw) ? raw.replace(/\/+$/, "") : null;
+	const raw = notifyEndpoint(config);
+	return typeof raw === "string" && /^https:\/\/[^/\s]+/.test(raw) ? trimTrailingSlashes(raw) : null;
 }
 
 /**
@@ -133,11 +169,43 @@ export function workerEndpoint(config) {
  * @param {() => string} [o.pcName]
  * @param {() => ({url: string, room: string}|null)} [o.reply]  where the phone may send lock-screen answers (T-35)
  */
-export function createPhonePush({ dir, endpoint, pcName = () => "", reply = () => null, fetchImpl = globalThis.fetch, now = Date.now, logger = {}, timeoutMs = 10_000 } = {}) {
+export function createPhonePush({ dir, endpoint, pcName = () => "", reply = () => null, fetchImpl = globalThis.fetch, now = Date.now, logger = {}, timeoutMs = 10_000, deviceOf = () => null } = {}) {
 	/** keyId → { keyId, key (base64), platform, token, environment, at } */
 	const regs = new Map();
-	const seenAnswers = new Set(); // T-35: answers already used (replay)
+	const seenAnswers = new Map(); // T-35: answers already used (replay): hash -> when
 	const file = dir ? join(dir, FILE) : null;
+	const seenFile = dir ? join(dir, SEEN_FILE) : null;
+	const seenHash = (k) => createHash("sha256").update(k).digest("hex").slice(0, 32);
+	// Audit 2026-12-02: only age removes an entry. Evicting by count would forget an answer still inside its
+	// window, and that answer could then be replayed; memory is bounded by refusing new answers when full.
+	const pruneSeen = () => {
+		const cut = now() - SEEN_KEEP_MS;
+		for (const [h, at] of seenAnswers) if (at < cut) seenAnswers.delete(h);
+	};
+	const loadSeen = () => {
+		if (!seenFile) return;
+		try {
+			const data = JSON.parse(readFileSync(seenFile, "utf8"));
+			for (const e of Array.isArray(data?.seen) ? data.seen : []) {
+				if (Array.isArray(e) && typeof e[0] === "string" && /^[0-9a-f]{32}$/.test(e[0]) && Number.isFinite(e[1])) seenAnswers.set(e[0], e[1]);
+			}
+			pruneSeen();
+		} catch {
+			// No file yet, or unreadable: start empty.
+		}
+	};
+	const saveSeen = () => {
+		if (!seenFile) return;
+		try {
+			mkdirSync(dir, { recursive: true });
+			const tmp = `${seenFile}.${process.pid}.tmp`;
+			writeFileSync(tmp, JSON.stringify({ v: 1, seen: [...seenAnswers] }), { mode: 0o600 });
+			renameSync(tmp, seenFile);
+			try { chmodSync(seenFile, 0o600); } catch { /* not every file system has modes */ }
+		} catch (err) {
+			log(`could not save used answers (${err?.code ?? "error"})`);
+		}
+	};
 	const log = (m) => logger.info?.(`mobile-remote: [push] ${m}`);
 
 	const load = () => {
@@ -146,7 +214,7 @@ export function createPhonePush({ dir, endpoint, pcName = () => "", reply = () =
 			const data = JSON.parse(readFileSync(file, "utf8"));
 			for (const r of Array.isArray(data?.regs) ? data.regs : []) {
 				const c = checkRegistration(r);
-				if (c.ok && c.reg) regs.set(c.reg.keyId, { ...c.reg, at: Number(r.at) || 0 });
+				if (c.ok && c.reg) regs.set(c.reg.keyId, { ...c.reg, at: Number(r.at) || 0, ...(typeof r.device === "string" ? { device: r.device } : {}) });
 			}
 		} catch {
 			// No file yet, or unreadable: start empty (the phone registers again on its next connection).
@@ -165,13 +233,15 @@ export function createPhonePush({ dir, endpoint, pcName = () => "", reply = () =
 		}
 	};
 	load();
+	loadSeen();
 
-	const register = (reg) => {
+	const register = (reg, device) => {
 		// The same phone re-keyed (reinstall, key reset): one registration per token.
 		for (const [id, r] of regs) if (r.token === reg.token && id !== reg.keyId) regs.delete(id);
 		regs.delete(reg.keyId);
 		if (regs.size >= MAX_REGISTRATIONS) regs.delete([...regs.values()].sort((a, b) => a.at - b.at)[0].keyId);
-		regs.set(reg.keyId, { ...reg, at: now() });
+		// The paired device that registered (null: the access-token path), so it can be forgotten with the device.
+		regs.set(reg.keyId, { ...reg, at: now(), ...(device ? { device } : {}) });
 		save();
 	};
 
@@ -196,13 +266,24 @@ export function createPhonePush({ dir, endpoint, pcName = () => "", reply = () =
 		get size() {
 			return regs.size;
 		},
+		/**
+		 * Forget one paired device's registrations: it became a computer, or (with `unattributed`) it was revoked, and
+		 * then those with no known device go too, since any of them may be that phone's. A forgotten phone gets no push
+		 * and its answers do not open. The owner's other phones keep theirs: they would not register again for days.
+		 */
+		forget(device, { unattributed = false } = {}) {
+			let gone = 0;
+			for (const [id, r] of regs) if (r.device === device || (unattributed && !r.device)) gone += regs.delete(id) ? 1 : 0;
+			if (gone) save();
+			return gone;
+		},
 		/** The registration a box names (or undefined). */
 		registration: (keyId) => regs.get(keyId),
 
 		/**
 		 * T-35: a lock-screen answer the relay handed over (`{t:"answer", d}` on this PC's room). Returns
-		 * `{ type, id, decision }` or null. Only a box sealed with a registered phone's key for this room opens;
-		 * answers older than ANSWER_MAX_AGE_MS, from the future, or seen before are dropped (no replay).
+		 * `{ type, id, decision }`, for a T-107 text reply `{ type: "message", id, sid, text }`, or null. Only a box sealed with a registered phone's key for this room opens;
+		 * answers older than ANSWER_MAX_AGE_MS, from the future, or seen before (this run or an earlier one) are dropped (no replay).
 		 */
 		openAnswer(box, room) {
 			const keyId = boxKeyId(box);
@@ -216,13 +297,20 @@ export function createPhonePush({ dir, endpoint, pcName = () => "", reply = () =
 			} catch {
 				return null;
 			}
-			const ok = a?.v === 1 && typeof a.id === "string" && a.id.length <= 200 && Number.isFinite(a.at)
-				&& ((a.type === "approval" && (a.decision === "approve" || a.decision === "decline")) || (a.type === "phone-action" && a.decision === "cancel"));
+			const ok = a?.v === 1 && typeof a.id === "string" && a.id.length > 0 && a.id.length <= 200 && Number.isFinite(a.at)
+				&& ((a.type === "approval" && (a.decision === "approve" || a.decision === "decline")) || (a.type === "phone-action" && a.decision === "cancel")
+					|| (a.type === "message" && checkMessage(a) !== null));
 			if (!ok || a.at < now() - ANSWER_MAX_AGE_MS || a.at > now() + 120_000) return null;
-			const seenKey = `${keyId}:${a.type}:${a.id}`;
+			const seenKey = seenHash(`${keyId}:${a.type}:${a.id}`);
 			if (seenAnswers.has(seenKey)) return null;
-			seenAnswers.add(seenKey);
-			if (seenAnswers.size > 256) seenAnswers.delete(seenAnswers.values().next().value);
+			pruneSeen();
+			if (seenAnswers.size >= MAX_SEEN) {
+				log("too many answers inside the replay window: refused");
+				return null;
+			}
+			seenAnswers.set(seenKey, now());
+			saveSeen();
+			if (a.type === "message") return { type: "message", id: a.id, ...checkMessage(a) };
 			return { type: a.type, id: a.id, decision: a.decision };
 		},
 
@@ -232,12 +320,17 @@ export function createPhonePush({ dir, endpoint, pcName = () => "", reply = () =
 		 */
 		async notify(n) {
 			if (endpoint === null || regs.size === 0) return 0;
-			const text = buildPlaintext({ ...n, pc: pcName(), reply: n.ask ? reply() : null, at: now() });
+			const at = now();
+			const target = n.ask || (REPLY_KINDS.has(n.kind) && n.sid) ? reply() : null;
+			const text = buildPlaintext({ ...n, pc: pcName(), reply: n.ask ? target : null, at });
+			// T-107: phones that turned wrist replies on also get the reply address on "needs you" / "done", so the
+			// notification can offer a text reply. Others get exactly the 3.5.x plaintext.
+			const wristText = !n.ask && target ? buildPlaintext({ ...n, pc: pcName(), reply: target, at }) : text;
 			let delivered = 0;
 			let dropped = false;
 			await Promise.all([...regs.values()].map(async (reg) => {
 				try {
-					const status = await sendOne(reg, text);
+					const status = await sendOne(reg, reg.wrist ? wristText : text);
 					if (status === 200) delivered++;
 					else if (status === 410) {
 						regs.delete(reg.keyId); // the app was removed or the token rotated
@@ -264,7 +357,7 @@ export function createPhonePush({ dir, endpoint, pcName = () => "", reply = () =
 			if (!c.ok) return sendError(res, 400, c.error), true;
 			if (c.forget) {
 				if (regs.delete(c.forget)) save();
-			} else register(c.reg);
+			} else register(c.reg, deviceOf(req));
 			return sendJson(res, 200, { ok: true, configured: endpoint !== null, actions: reply() !== null }), true;
 		},
 	};
@@ -280,10 +373,9 @@ export function replyTarget(relay) {
 	return m ? { url: `https://${m[1]}`, room: relay.identity.roomId } : null;
 }
 
-/** The lock-screen text of a phone action (T-35): the agent's own words, with a symbol per kind. */
+/** The lock-screen text of a phone action (T-35): the agent's own words. Titles are plain text (no emoji). */
 export function phoneActionText(frame) {
 	const a = frame?.args ?? {};
-	const icon = { add_reminder: "⏰", add_event: "📅", set_alarm: "⏰", set_timer: "⏱", open_link: "🔗" }[frame?.action] ?? "📱";
 	const what =
 		frame?.action === "add_reminder" ? `${a.title ?? ""} · ${a.at ?? ""}`
 		: frame?.action === "add_event" ? `${a.title ?? ""} · ${a.start ?? ""}`
@@ -292,18 +384,28 @@ export function phoneActionText(frame) {
 		: frame?.action === "open_link" ? String(a.url ?? "")
 		: "";
 	const label = { add_reminder: "Add reminder", add_event: "Add event", set_alarm: "Set alarm", set_timer: "Set timer", open_link: "Open link" }[frame?.action] ?? "Phone action";
-	return { title: `${icon} ${label}`, body: `${what}?` };
+	return { title: label, body: `${what}?` };
 }
 
 /**
  * T-35 wiring in one call (lib/index.js): lock-screen answers from the relay → the pending approval or phone
  * action. `approve(id, outcome)` and `cancelPhoneAction(id)` return whether something was pending.
  */
-export function attachPushAnswers({ connector, phonePush, room, approve, cancelPhoneAction, logger = {} }) {
+export function attachPushAnswers({ connector, phonePush, room, approve, cancelPhoneAction, sendMessage = null, logger = {} }) {
 	if (typeof connector?.onAnswer !== "function") return () => {};
 	return connector.onAnswer((box) => {
 		const a = phonePush.openAnswer(box, room());
 		if (!a) return void logger.info?.("mobile-remote: [push] lock-screen answer dropped (not ours, old or replayed)");
+		if (a.type === "message") {
+			// T-107: a wrist / lock-screen text reply becomes an ordinary follow-up in that session. Counts only, no text.
+			if (typeof sendMessage !== "function") return void logger.info?.("mobile-remote: [push] text reply dropped (not wired)");
+			return void Promise.resolve()
+				.then(() => sendMessage(a.sid, a.text, a.id))
+				.then(
+					(sent) => logger.info?.(`mobile-remote: [push] text reply (${[...a.text].length} chars) → ${sent ? "sent" : "session ended"}`),
+					(err) => logger.info?.(`mobile-remote: [push] text reply failed (${err?.name ?? "error"})`),
+				);
+		}
 		const done = a.type === "approval" ? approve(a.id, a.decision === "approve" ? "allowed-once" : "rejected") : cancelPhoneAction(a.id);
 		logger.info?.(`mobile-remote: [push] lock-screen ${a.type} ${a.decision} → ${done ? "applied" : "no longer pending"}`);
 	});

@@ -45,6 +45,7 @@ export const RPC_PAYLOAD_ADAPTER = {
 	"session.selectModel": (p) => ({ request: p }),
 	"session.cancel": (p) => ({ request: p }),
 	"session.fork": (p) => ({ request: p }),
+	"session.rename": (p) => ({ request: p }),
 	"session.models": () => ({}),
 	"session.history": () => ({}),
 	"session.control": () => ({}),

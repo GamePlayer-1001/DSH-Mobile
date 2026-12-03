@@ -23,7 +23,7 @@ const DROP_REQUEST = new Set([
 	"x-dsh-relay-peer", "x-dsh-mobile-client-ip",
 ]);
 const DROP_RESPONSE = new Set(["connection", "keep-alive", "transfer-encoding", "set-cookie", "proxy-authenticate", "upgrade"]);
-const DENIED = [/^\/api\/qr-config(\/|$)/, /^\/api\/qr\.png(\/|$)/, /^\/api\/relay(\/|$)/, /^\/api\/dev(\/|$)/];
+const DENIED = [/^\/api\/qr-config(\/|$)/, /^\/api\/qr\.png(\/|$)/, /^\/api\/relay(\/|$)/, /^\/api\/dev(\/|$)/, /^\/api\/agent-hub(\/|$)/];
 
 /** 返回 null 表示放行；否则返回拒绝原因。导出以便直接测试。 */
 export function checkPath(rawPath, basePath) {
