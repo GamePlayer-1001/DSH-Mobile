@@ -24,7 +24,6 @@ import { createCapableTracker, GRACE_MS } from "./phone-announce.js";
 import { isProtectedPath } from "./protected-paths.js";
 import { readBody, sendError, sendJson } from "./http-util.js";
 
-export const TOOLBOX_FEATURE = "toolbox-install";
 /** The app announces "I can answer toolbox offers" with this header on its events stream. */
 export const TOOLBOX_HEADER = "x-dsh-toolbox";
 export const MANIFEST_SCHEMA = "dsh-mobile.tool/1";

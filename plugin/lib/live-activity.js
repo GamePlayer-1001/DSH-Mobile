@@ -6,8 +6,17 @@
  *   agent's state it decides whether to push, with which priority → the Worker's
  *   `POST /api/push/live-activity` (relay/cloudflare/src/apns.js) forwards it to APNs.
  *
- * Inert until both ends are configured: without `config.liveActivityPush.endpoint` nothing is sent
- * (the sender answers `skipped`), and the Worker answers 503 until the owner adds the APNs key.
+ * Through https://dsh.claud.ing unless configured otherwise (liveActivityEndpoint in config.js;
+ * `liveActivityPush.endpoint: ""` = off: the sender answers `skipped`). Nothing is sent before a phone has
+ * registered a token. The Worker answers 503 while it has no APNs key. The content is not end-to-end
+ * encrypted: the Worker and Apple can read it.
+ * The token answer says which (`push`): without it the app lets the activity go stale soon after it
+ * leaves the foreground instead of showing a state nobody updates.
+ *
+ * The end: when the computer goes quiet, one `end` push with the result ("Completed", or "Failed" when a
+ * turn of this run ended in an error, an interruption or a cancel), dismissed END_DISMISS_AFTER_MS
+ * later. On the wire the result is state `idle` / `error` with those words, which every deployed
+ * Worker accepts; an activity never shows either state while its task runs.
  *
  * Budget (§5.2 "mix priority 5 and 10 so the hourly budget lasts"; Apple publishes no numbers):
  *   - priority 10 only when something new needs the user (needs-you count rose) and for the end,
@@ -26,12 +35,13 @@
  * every 5 s while a token is registered (approvals and questions), and closes it on shutdown; the route is in
  * lib/routes/app-state.js. Config: `liveActivityPush.endpoint` (lib/config.js).
  */
+import { liveActivityEndpoint } from "./config.js";
 import { readBody, sendError, sendJson } from "./http-util.js";
 
 export const MIN_GAP_MS = 60_000;
 export const KEEPALIVE_MS = 25 * 60_000;
 export const STALE_AFTER_MS = 30 * 60_000;
-export const END_DISMISS_AFTER_MS = 15 * 60_000;
+export const END_DISMISS_AFTER_MS = 60_000;
 export const P10_PER_HOUR = 12;
 export const ALL_PER_HOUR = 60;
 export const MAX_ACTIVITY_MS = 8 * 3600_000;
@@ -51,7 +61,12 @@ const DEFAULT_LABELS = {
 	error: "Something failed",
 	offline: "Not connected",
 	needsYouCount: "{0} waiting for you",
+	done: "Completed",
+	failed: "Failed",
 };
+/** Turn end reasons (the same split as the completed / failed notifications in lib/index.js). */
+const DONE_REASONS = new Set(["completed", "max-tokens"]);
+const FAILED_REASONS = new Set(["error", "interrupted", "aborted"]);
 // eslint-disable-next-line no-control-regex
 const clean = (v, max) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) : "");
 
@@ -69,7 +84,8 @@ export function checkLabels(raw) {
 
 /**
  * What the Live Activity shows, from the plugin's summary of the agent:
- * `{ running, needsYou, failed?, thinking?, task?, session?, connected? }`.
+ * `{ running, needsYou, failed?, thinking?, task?, session?, connected?, ended? }`; `ended`
+ * (`"done"` | `"failed"`) is the last content of a run.
  * Field names are the app's `DSHActivityAttributes.ContentState` (ios/Shared/DSHWidgetShared.swift).
  */
 export function contentState(summary, labels = DEFAULT_LABELS) {
@@ -81,7 +97,9 @@ export function contentState(summary, labels = DEFAULT_LABELS) {
 		: summary?.failed ? "error"
 		: running > 0 ? (summary?.thinking ? "thinking" : "working")
 		: "idle";
-	const cs = { state, label: labels[state], frame: FRAMES[state], running, needsYou };
+	const ended = summary?.ended === "failed" ? "failed" : summary?.ended === "done" ? "done" : null;
+	const shown = ended === "failed" ? "error" : ended ? "idle" : state;
+	const cs = { state: shown, label: labels[ended ?? state], frame: FRAMES[shown], running, needsYou };
 	const task = clean(summary?.task, 80);
 	if (task) cs.task = task;
 	const session = clean(summary?.session, 120);
@@ -141,12 +159,15 @@ export function buildPayload(cs, { now, event = "update", alert = false, pcName 
 	return payload;
 }
 
+/** The Worker's base URL, or null while not configured (https only). */
+const workerBase = (endpoint) => (typeof endpoint === "string" && /^https:\/\/[^/\s]+/.test(endpoint) ? endpoint.replace(/\/+$/, "") : null);
+
 /**
  * Sends one push through the Worker. Without an endpoint: `{ skipped: "not-configured" }`, nothing
  * leaves the computer. Returns `{ ok, gone }` (`gone`: the activity is over, drop the token).
  */
 export function createWorkerSender({ endpoint, fetchImpl = globalThis.fetch, timeoutMs = 10_000 } = {}) {
-	const base = typeof endpoint === "string" && /^https:\/\/[^/\s]+/.test(endpoint) ? endpoint.replace(/\/+$/, "") : null;
+	const base = workerBase(endpoint);
 	return async ({ token, environment, priority, payload }) => {
 		if (!base) return { skipped: "not-configured" };
 		const res = await fetchImpl(`${base}/api/push/live-activity`, {
@@ -162,10 +183,11 @@ export function createWorkerSender({ endpoint, fetchImpl = globalThis.fetch, tim
 /**
  * @param {object} o
  * @param {(push: object) => Promise<object>} o.send   usually createWorkerSender(...)
+ * @param {boolean} [o.canPush]     whether `send` reaches a Worker (told to the phone)
  * @param {() => number} [o.now]
  * @param {{ debug?: Function, info?: Function }} [o.logger]
  */
-export function createLiveActivity({ send, now = Date.now, logger = {}, setTimer = setTimeout, clearTimer = clearTimeout, keepAliveEvery = 5 * 60_000 } = {}) {
+export function createLiveActivity({ send, canPush = false, now = Date.now, logger = {}, setTimer = setTimeout, clearTimer = clearTimeout, keepAliveEvery = 5 * 60_000, deviceOf = () => null } = {}) {
 	/** activityId → registration */
 	const regs = new Map();
 	let ticker = null;
@@ -183,8 +205,16 @@ export function createLiveActivity({ send, now = Date.now, logger = {}, setTimer
 	};
 	let current = contentState({ running: 0, needsYou: 0 });
 	let lastSummary = { running: 0, needsYou: 0 };
+	/** sessionId → when its last turn failed (a new turn, or one that succeeds, removes it). */
+	const failures = new Map();
 
 	const log = (msg) => logger.debug?.(`[live-activity] ${msg}`);
+
+	/** The last content of a run: its result, and still the task it was about. */
+	const finalState = (reg) => {
+		const failed = [...failures.values()].some((at) => at >= reg.since);
+		return contentState({ running: 0, needsYou: 0, ended: failed ? "failed" : "done", task: reg.last?.task, session: reg.last?.session }, reg.labels);
+	};
 
 	async function push(id, reg, ending = false) {
 		if (reg.timer) {
@@ -192,7 +222,7 @@ export function createLiveActivity({ send, now = Date.now, logger = {}, setTimer
 			reg.timer = null;
 		}
 		const t = now();
-		const next = contentState(lastSummary, reg.labels);
+		const next = ending ? finalState(reg) : contentState(lastSummary, reg.labels);
 		const d = decidePush(reg, next, t, { ending });
 		if (d.expired) {
 			regs.delete(id);
@@ -217,13 +247,22 @@ export function createLiveActivity({ send, now = Date.now, logger = {}, setTimer
 	}
 
 	return {
+		/** A turn of a main session started (`kind` "start") or ended with that reason kind. */
+		turn(sessionId, kind) {
+			if (kind !== "start" && !DONE_REASONS.has(kind) && !FAILED_REASONS.has(kind)) return;
+			failures.delete(sessionId);
+			if (!FAILED_REASONS.has(kind)) return;
+			failures.set(sessionId, now());
+			if (failures.size > 64) failures.delete(failures.keys().next().value);
+		},
+
 		/** The agent's summary changed: `{ running, needsYou, failed?, thinking?, task?, session? }`. */
 		update(summary) {
 			lastSummary = summary ?? { running: 0, needsYou: 0 };
 			current = contentState(lastSummary);
 			for (const [id, reg] of regs) {
 				const next = contentState(lastSummary, reg.labels);
-				// Quiet now and it was active: end the activity (priority 10, dismissed after 15 min).
+				// Quiet now and it was active: end the activity (priority 10, dismissed after a minute).
 				const ending = !isActive(next) && reg.last !== null && isActive(reg.last);
 				void push(id, reg, ending);
 			}
@@ -259,10 +298,13 @@ export function createLiveActivity({ send, now = Date.now, logger = {}, setTimer
 			const prev = regs.get(id);
 			regs.set(id, {
 				token: body.token,
+				device: deviceOf(req),
 				environment,
 				labels: checkLabels(body.labels),
 				pcName: clean(body.pcName, 60),
 				startedAt,
+				// This computer's clock (startedAt is the phone's): failures from here on are this run's.
+				since: prev?.since ?? now(),
 				// The app started the activity with what it knew: count that as the last state shown.
 				last: prev?.last ?? (body.contentState && typeof body.contentState === "object" ? contentState(body.contentState, checkLabels(body.labels)) : null),
 				lastSentAt: prev?.lastSentAt ?? null,
@@ -271,7 +313,16 @@ export function createLiveActivity({ send, now = Date.now, logger = {}, setTimer
 			});
 			startTicker();
 			log(`registered ${id}`);
-			return sendJson(res, 200, { ok: true, budget: { p10PerHour: P10_PER_HOUR, perHour: ALL_PER_HOUR, minGapMs: MIN_GAP_MS } }), true;
+			return sendJson(res, 200, { ok: true, push: canPush, budget: { p10PerHour: P10_PER_HOUR, perHour: ALL_PER_HOUR, minGapMs: MIN_GAP_MS } }), true;
+		},
+
+		/** Forget one paired device's tokens; with `unattributed` (a revoke) also those of no known device. */
+		forget(device, { unattributed = false } = {}) {
+			for (const [id, reg] of regs) {
+				if (reg.device !== device && !(unattributed && !reg.device)) continue;
+				if (reg.timer) clearTimer(reg.timer);
+				regs.delete(id);
+			}
 		},
 
 		/** For tests and diagnostics. */
@@ -296,22 +347,23 @@ export function createLiveActivity({ send, now = Date.now, logger = {}, setTimer
 	};
 }
 
-export { STATES as LIVE_ACTIVITY_STATES };
 
 /**
  * The plugin's side in one call (lib/index.js): the service, the agent summary it pushes, and the 5 s look
  * (approvals and questions come and go without an agent status change) while a token is registered.
- * `refresh()` on every agent status change; `close()` on shutdown.
+ * `refresh()` on every agent status change; `sessionEvent()` on every session event; `close()` on shutdown.
  *
  * @param {object} o
  * @param {object} o.ctx            the plugin context (`ctx.get("agents")`, `ctx.logger`)
  * @param {object} o.config         the plugin config (`liveActivityPush.endpoint`)
  * @param {(agent: object) => string} o.agentSessionId
  * @param {(session: object) => string} o.sessionTitleOf
- * @param {() => Array<{rpcId?: unknown}>} o.pending  pending approvals and questions (one entry per phone)
+ * @param {() => Array<{rpcId?: unknown, sessionId?: string}>} o.pending  pending approvals and questions (one entry per phone)
  */
-export function attachLiveActivity({ ctx, config, agentSessionId, sessionTitleOf, pending, send, every = 5_000 }) {
-	const service = createLiveActivity({ send: send ?? createWorkerSender({ endpoint: config?.liveActivityPush?.endpoint }), logger: ctx?.logger ?? {} });
+export function attachLiveActivity({ ctx, config, agentSessionId, sessionTitleOf, pending, send, now, every = 5_000, deviceOf }) {
+	const endpoint = liveActivityEndpoint(config);
+	const service = createLiveActivity({ send: send ?? createWorkerSender({ endpoint }), canPush: workerBase(endpoint) !== null, now, logger: ctx?.logger ?? {}, deviceOf });
+	const showTitles = config?.liveActivityPush?.titles === true;
 	const summary = () => {
 		let running = 0, task, session;
 		for (const a of ctx.get("agents")?.list?.() ?? []) {
@@ -319,11 +371,17 @@ export function attachLiveActivity({ ctx, config, agentSessionId, sessionTitleOf
 			running++;
 			if (!session) {
 				session = agentSessionId(a);
-				task = sessionTitleOf(a.session);
+				// T-84: the title is free text the user wrote; it travels to Apple in clear (an activity update cannot be
+				// sealed), so it is sent only when the owner turns `liveActivityPush.titles` on.
+				task = showTitles ? sessionTitleOf(a.session) : undefined;
 			}
 		}
 		// The same approval or question goes to every connected phone: count it once.
-		const needsYou = new Set(pending().map((e) => e?.rpcId)).size;
+		const waiting = new Map(pending().map((e) => [e?.rpcId, e?.sessionId]));
+		const needsYou = waiting.size;
+		// A tap opens the one conversation that waits; with several, none, so the app shows its inbox.
+		if (needsYou === 1) session = [...waiting.values()][0] || session;
+		else if (needsYou > 1) session = undefined;
 		return { running, needsYou, task, session };
 	};
 	const refresh = () => {
@@ -338,8 +396,14 @@ export function attachLiveActivity({ ctx, config, agentSessionId, sessionTitleOf
 	timer?.unref?.();
 	return {
 		handle: (req, res, method) => service.handle(req, res, method),
+		forget: (device, options) => service.forget(device, options),
 		refresh,
 		summary,
+		sessionEvent(session, event) {
+			if (session?.header?.origin === "subagent") return;
+			if (event?.type === "turn/start") service.turn(session?.id, "start");
+			else if (event?.type === "turn/end") service.turn(session?.id, event.data?.reason?.kind);
+		},
 		get size() {
 			return service.size;
 		},

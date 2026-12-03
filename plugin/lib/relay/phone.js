@@ -104,8 +104,9 @@ export class PhoneSession {
  *   mode:"standby"：待命会话（握手负载 mode:"standby"；走收费的中继，不顶替也不被顶替，第一个请求后转正，见 connector.js）。
  *   signal：开一条 P2P 信令连接（T-26）：地址带 `?mode=signal`，握手负载带 `mode:"signal"`，之后只收发
  *   SIGNAL 帧（phone.signal() / phone.signals / phone.onSignal）。
+ *   kind:"computer"：一台电脑以电脑身份连另一台（T-94，lib/peer/）；对方只会把它升为电脑，不会降为手机。
  */
-export function connectPhone({ relayUrl, room, pcPub, device, name = "Phone", otp, WebSocketImpl = globalThis.WebSocket, timeoutMs = 10_000, resume = false, lan = false, signal = false, mode }) {
+export function connectPhone({ relayUrl, room, pcPub, device, name = "Phone", otp, WebSocketImpl = globalThis.WebSocket, timeoutMs = 10_000, resume = false, lan = false, signal = false, mode, kind }) {
 	return new Promise((resolve, reject) => {
 		const phone = new PhoneSession();
 		// lan：电脑 LAN 桥上的局域网加密通道（T-25），路径不带房间号（房间号只在 Noise 的序言里）
@@ -136,7 +137,7 @@ export function connectPhone({ relayUrl, room, pcPub, device, name = "Phone", ot
 			noise = new NoiseInitiator({ s: device, rs: pcPub, prologue: enc.encode(`DSH-RELAY/1|${room}`) });
 			stage = "handshake";
 			phone._setState("handshake");
-			ws.send(noise.writeMessage1(enc.encode(JSON.stringify({ v: 1, name, ...(signal ? { mode: "signal" } : mode === "standby" || mode === "bulk" ? { mode } : {}), ...(otp && !opened && !signal && !mode ? { otp } : {}) }))));
+			ws.send(noise.writeMessage1(enc.encode(JSON.stringify({ v: 1, name, ...(kind ? { kind } : {}), ...(signal ? { mode: "signal" } : mode === "standby" || mode === "bulk" ? { mode } : {}), ...(otp && !opened && !signal && !mode ? { otp } : {}) }))));
 			if (opened) {
 				clearTimeout(phone._rehandshakeTimer);
 				phone._rehandshakeTimer = setTimeout(() => phone.close(4408, "re-handshake timeout"), timeoutMs);

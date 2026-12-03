@@ -13,6 +13,7 @@ import { b64u as relayB64u } from "../relay/crypto.js";
 import { pairingFingerprint as pairingFingerprintOf } from "../relay/fingerprint.js";
 import { RETIRED_ROOM_MS, retireIdentity, rotateIdentity } from "../relay/identity.js";
 import { buildPairingUri } from "../relay/pairing.js";
+import { peersOf } from "../peer/index.js";
 import { NOT_HANDLED } from "./route-groups.js";
 
 export async function handlePairingRoutes(deps, req, res, url, rest, method, miss) {
@@ -53,6 +54,7 @@ export async function handlePairingRoutes(deps, req, res, url, rest, method, mis
 			// it can be on with the relay off.
 			enabled: deps.relay?.remote === true,
 			lanNoise: lanNoiseUrls().length > 0,
+			...(deps.agentHub?.enabled === true ? { peers: true } : {}), // T-94: the other-computers card
 			...(deps.relay
 				? {
 					// 待命 = 允许使用中继，但现在没有连着：没有已配对的手机，也没有有效的配对码
@@ -60,6 +62,7 @@ export async function handlePairingRoutes(deps, req, res, url, rest, method, mis
 					roomId: deps.relay.identity.roomId,
 					publicKey: relayB64u.enc(deps.relay.identity.x.pub),
 					relays: deps.relay.connector.status(),
+					...((o) => (o ? { offline: o } : {}))(deps.relay.offlineWatch?.outage()), // 0.31: only while the relay link has been down for 2+ minutes
 					devices: deps.relay.devices.list(),
 					pendingPairings: deps.relay.devices.pendingPairings(),
 				}
@@ -86,7 +89,9 @@ export async function handlePairingRoutes(deps, req, res, url, rest, method, mis
 		}
 		// T-62 fix: a code made now would carry the key that is about to be replaced.
 		if (deps.relay.rotating) return error(res, 409, "relay-rotating", "正在更换中继密钥，请稍后再试 / the relay key is being replaced; try again in a moment");
-		const { otp, expiresAt } = deps.relay.devices.createPairing(typeof body?.deviceName === "string" ? body.deviceName : undefined, { relay: deps.relay.remote === true });
+		// T-89 (audit F1): the owner says on this desktop what the code pairs; a device's own word can only make it a computer.
+		if (body?.kind !== undefined && body.kind !== "phone" && body.kind !== "computer") return error(res, 400, "bad-request", "kind: phone or computer");
+		const { otp, expiresAt } = deps.relay.devices.createPairing(typeof body?.deviceName === "string" ? body.deviceName : undefined, { relay: deps.relay.remote === true, kind: body?.kind === "computer" ? "computer" : "phone" });
 		deps.relay.demand.sync(); // 有了配对码：现在才连中继，等手机来（码过期没人用就再断开）
 		// lan=（B8）：手机在家时直接在局域网上走同一套加密，不必绕中继
 		const uri = buildPairingUri({ relays: deps.relay.remote === true ? deps.relay.urls : [], roomId: deps.relay.identity.roomId, pcPub: deps.relay.identity.x.pub, otp, name: deps.relay.name, lan: lanNoiseUrls() });
@@ -98,6 +103,42 @@ export async function handlePairingRoutes(deps, req, res, url, rest, method, mis
 		// 二维码里没有任何长期秘密：一次性配对码 5 分钟内有效、只能用一次；电脑的公钥本来就不是秘密。
 		sendJson(res, 200, { ok: true, uri, qr, fingerprint, expiresAt }, { "cache-control": "no-store" });
 		return;
+	}
+	// T-94: this computer as the host of a team discussion. Under /relay, so a relayed request never reaches it
+	// (lib/relay/serve.js), and behind the desktop gate like the rest.
+	// Agent Hub off: these paths do not exist (as 3.5.x).
+	if (deps.agentHub?.enabled === true && (rest === "/relay/peers" || rest === "/relay/peers/check" || rest === "/relay/peers/forget" || rest === "/relay/device-kind")) {
+		const gate = localDesktopGate(req);
+		if (!gate.ok) return error(res, 403, gate.code, gate.detail);
+		const list = peersOf(deps.relay?.name, config.p2p?.stun);
+		if (method === "GET" && rest === "/relay/peers") return sendJson(res, 200, { ok: true, peers: list.list() });
+		if (requirePost(method, res)) return;
+		const body = await readJson(req, res, 8192);
+		if (body === undefined) return;
+		const id = String(body?.id ?? "");
+		try {
+			if (rest === "/relay/peers") return sendJson(res, 200, { ok: true, peer: await list.pair(body?.link, { address: body?.address }) });
+			if (rest === "/relay/peers/forget") return sendJson(res, 200, { ok: true, forgotten: list.forget(id) });
+			if (rest === "/relay/device-kind") {
+				// A device paired as a phone that is really a computer: from now on it is one (one way). Its agent
+				// processes started as a phone end.
+				if (body?.kind !== "computer") return error(res, 400, "bad-request", "kind: computer");
+				const done = deps.relay?.devices?.markComputer(id) === true;
+				if (done) {
+					deps.agentHub?.processes?.endDevice(id, "device-kind");
+					// What it opened or registered as a phone ends too: the event stream kept delivering phone frames.
+					deps.relay.connector?.dropDevice(id);
+					deps.phonePush?.forget(id);
+					deps.liveActivity?.forget(id);
+				}
+				return sendJson(res, 200, { ok: true, changed: done });
+			}
+			// Reach it and ask what it shows a computer: the agents allowed into the discussion there.
+			const r = await list.request(id, { path: `${basePath}/api/agents`, headers: { accept: "application/json" } }, { via: body?.via });
+			return sendJson(res, 200, { ok: true, via: r.via, status: r.status, agents: Array.isArray(r.json?.agents) ? r.json.agents.map((a) => ({ id: a.id, name: a.name, state: a.state })) : null });
+		} catch (err) {
+			return error(res, err.status ?? 502, err.code ?? "peer-unreachable", err.message);
+		}
 	}
 	if (rest === "/relay/revoke") {
 		if (requirePost(method, res)) return;
@@ -124,6 +165,10 @@ export async function handlePairingRoutes(deps, req, res, url, rest, method, mis
 		deps.relay.rotating = true;
 		try {
 			deps.relay.devices.cancelPairings();
+			// Its push registration goes with it: the revoked phone kept getting pushes naming the new room, and its
+			// sealed answers still approved (reproduced 2026-12-01).
+			deps.phonePush?.forget(body.id, { unattributed: true });
+			deps.liveActivity?.forget(body.id, { unattributed: true });
 			result.revoked = deps.relay.devices.revoke(body.id);
 			for (const device of deps.relay.devices.list()) {
 				if (deps.relay.devices.revoke(device.id)) result.repairRequired += 1;

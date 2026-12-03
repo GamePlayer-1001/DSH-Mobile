@@ -28,6 +28,7 @@ export async function handleNotificationsRoutes(deps, req, res, url, rest, metho
 		if (requirePost(method, res)) return;
 		const body = await readJson(req, res);
 		if (body === undefined) return;
+		const readBefore = readIds.size;
 		if (body?.all === true) {
 			for (const id of notifStore.keys()) readIds.add(id);
 		} else if (Array.isArray(body?.ids)) {
@@ -41,6 +42,8 @@ export async function handleNotificationsRoutes(deps, req, res, url, rest, metho
 			return error(res, 400, "bad-request", "expected { ids } or { all: true }");
 		}
 		scheduleReadPersist();
+		// Read on one device = read everywhere: the other phones refresh their list (inbox, bell).
+		if (readIds.size !== readBefore) broadcast({ type: "notifications/changed" });
 		sendJson(res, 200, { ok: true });
 		return;
 	}
@@ -75,7 +78,7 @@ export async function handleNotificationsRoutes(deps, req, res, url, rest, metho
 		if (requirePost(method, res)) return;
 		const results = [];
 		for (const target of config.pushUrls) {
-			const outcome = await pushTracked(target, "test", "🔔 测试通知", "配置验证", "收到即说明该通道配置正确（来自 DSH Remote）", "");
+			const outcome = await pushTracked(target, "test", "测试通知", "配置验证", "收到即说明该通道配置正确（来自 DSH Remote）", "");
 			results.push({ name: target.name, format: target.format, ok: outcome.ok, ...(outcome.ok ? {} : { error: outcome.error }) });
 		}
 		sendJson(res, 200, { ok: true, channels: results.length, results });

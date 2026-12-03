@@ -29,7 +29,7 @@ const cleanName = (s) => {
 const fingerprint = (pub) => hex(sha256(pub)).slice(0, 16);
 
 export class DeviceStore {
-	constructor({ dir, now = Date.now, otpTtlMs = OTP_TTL_MS, maxDevices = MAX_DEVICES } = {}) {
+	constructor({ dir, now = Date.now, otpTtlMs = OTP_TTL_MS, maxDevices = MAX_DEVICES, log = (m) => console.warn(m) } = {}) {
 		this.file = join(dir, "devices.json");
 		this.dir = dir;
 		this.now = now;
@@ -39,6 +39,7 @@ export class DeviceStore {
 		this.otps = new Map(); // sha256(otp) hex -> { expiresAt, name }
 		this.revokeListeners = new Set();
 		this.lastPersist = 0;
+		this.log = log;
 		this.#load();
 	}
 
@@ -48,16 +49,31 @@ export class DeviceStore {
 			const raw = JSON.parse(readFileSync(this.file, "utf8"));
 			if (raw?.v !== 1 || !Array.isArray(raw.devices)) return;
 			this.devices = raw.devices
-				.map((d) => ({ id: String(d.id), name: cleanName(d.name), pub: b64u.dec(d.pub), createdAt: Number(d.createdAt) || 0, lastSeen: Number(d.lastSeen) || 0, relay: d.relay !== false }))
+				.map((d) => ({ id: String(d.id), name: cleanName(d.name), pub: b64u.dec(d.pub), createdAt: Number(d.createdAt) || 0, lastSeen: Number(d.lastSeen) || 0, relay: d.relay !== false, kind: d.kind === "computer" ? "computer" : "phone" }))
 				.filter((d) => d.pub.length === 32 && d.id === fingerprint(d.pub));
 		} catch {
 			/* 损坏的名单 = 没有已配对设备（宁可让人重新配对，也不放行不认识的东西） */
 		}
 	}
+	/**
+	 * Audit 2026-12-02: a full or read-only disk (ENOSPC, EACCES, …) must not throw out of authorize()
+	 * — the connector would kick a paired phone as a bad frame. The list stays right in memory, the
+	 * error is logged, and the next write retries. Returns whether the file was written.
+	 */
+	#save() {
+		try {
+			this.#persist();
+			return true;
+		} catch (e) {
+			this.lastPersist = this.now(); // retry with the next change or after the touch interval, not on every frame
+			this.log(`relay: devices.json could not be saved (${e?.code ?? e?.message ?? e}); paired devices keep working until restart`);
+			return false;
+		}
+	}
 	#persist() {
 		mkdirSync(this.dir, { recursive: true, mode: 0o700 });
 		const tmp = `${this.file}.${process.pid}.tmp`;
-		const body = { v: 1, devices: this.devices.map((d) => ({ id: d.id, name: d.name, pub: b64u.enc(d.pub), createdAt: d.createdAt, lastSeen: d.lastSeen, relay: d.relay !== false })) };
+		const body = { v: 1, devices: this.devices.map((d) => ({ id: d.id, name: d.name, pub: b64u.enc(d.pub), createdAt: d.createdAt, lastSeen: d.lastSeen, relay: d.relay !== false, ...(d.kind === "computer" ? { kind: "computer" } : {}) })) };
 		writeFileSync(tmp, `${JSON.stringify(body)}\n`, { mode: 0o600 });
 		renameSync(tmp, this.file);
 		try {
@@ -70,7 +86,25 @@ export class DeviceStore {
 
 	/** 给 UI 看的列表：不含公钥全文，只有稳定的 id（公钥指纹）。 */
 	list() {
-		return this.devices.map(({ id, name, createdAt, lastSeen, relay }) => ({ id, name, createdAt, lastSeen, via: relay === false ? "lan" : "relay" }));
+		return this.devices.map(({ id, name, createdAt, lastSeen, relay, kind }) => ({ id, name, createdAt, lastSeen, via: relay === false ? "lan" : "relay", kind: kind ?? "phone" }));
+	}
+	/** T-89: "phone" or "computer" for a paired device id; null when it is not (or no longer) paired. */
+	kindOf(id) {
+		const d = this.devices.find((x) => x.id === id);
+		return d ? (d.kind ?? "phone") : null;
+	}
+	/**
+	 * T-94: mark a device paired before device kinds existed (or by the phone QR) as a computer, from this desktop.
+	 * One way, as in `authorize`: nothing makes a computer a phone again but pairing it anew.
+	 */
+	markComputer(id) {
+		const d = this.devices.find((x) => x.id === id);
+		if (!d) return false;
+		if (d.kind !== "computer") {
+			d.kind = "computer";
+			this.#save();
+		}
+		return true;
 	}
 	/** How many devices were paired for remote access (the relay), not only for the LAN (T-71, C-04). */
 	relayPaired() {
@@ -81,7 +115,7 @@ export class DeviceStore {
 	}
 	touch(device) {
 		device.lastSeen = this.now();
-		if (this.now() - this.lastPersist > 60_000) this.#persist();
+		if (this.now() - this.lastPersist > 60_000) this.#save();
 	}
 
 	/** Void every pairing code not yet used (T-62: codes shown with a key that is being replaced). */
@@ -96,7 +130,7 @@ export class DeviceStore {
 		const i = this.devices.findIndex((d) => d.id === id);
 		if (i < 0) return false;
 		const [gone] = this.devices.splice(i, 1);
-		this.#persist();
+		this.#save(); // a failed write still revokes now: the listeners below kick its connections
 		for (const fn of this.revokeListeners) fn(gone.id);
 		return true;
 	}
@@ -109,12 +143,12 @@ export class DeviceStore {
 	 * 生成一次性配对码。返回明文码（只此一次）与过期时间。
 	 * `relay: false` = a code for the LAN-only QR (T-71): the phone it pairs is a LAN device.
 	 */
-	createPairing(name, { relay = true } = {}) {
+	createPairing(name, { relay = true, kind = "phone" } = {}) {
 		this.#sweep();
 		while (this.otps.size >= MAX_PENDING_OTPS) this.otps.delete(this.otps.keys().next().value); // 最旧的让位
 		const otp = b64u.enc(randomBytesU8(16));
 		const expiresAt = this.now() + this.otpTtlMs;
-		this.otps.set(hex(sha256(otp)), { expiresAt, name: name ? cleanName(name) : undefined, relay: relay !== false });
+		this.otps.set(hex(sha256(otp)), { expiresAt, name: name ? cleanName(name) : undefined, relay: relay !== false, kind: kind === "computer" ? "computer" : "phone" });
 		return { otp, expiresAt };
 	}
 	#sweep() {
@@ -142,6 +176,7 @@ export class DeviceStore {
 
 	/**
 	 * 握手成功之后、放行之前的最后一道关：这把公钥是不是我们认的？
+	 * `info.viaRelay`: the connection came in through the relay (not the LAN bridge); a LAN-only device is refused there.
 	 * @returns {{ device, newlyPaired:boolean } | { refused:"full" } | null} null = 拒绝（不要回应、直接踢掉）；
 	 *   `{ refused: "full" }` = 配对码有效但设备名单满了：码**不作废**（撤销一台旧手机后同一个码还能用），
 	 *   连接器据此用单独的关闭原因告诉手机「已配对设备已满」，而不是让它以为码过期了。
@@ -157,9 +192,16 @@ export class DeviceStore {
 				if (this.otps.get(key)?.relay) {
 					this.otps.delete(key);
 					known.relay = true;
-					this.#persist();
+					this.#save();
 				}
 			}
+			if (info.kind === "computer" && known.kind !== "computer") {
+				known.kind = "computer"; // T-89: one way only
+				this.#save();
+			}
+			// T-83: a phone paired for the LAN only has no business on the relay unless it just scanned a remote-access code
+			// (handled above, which sets `relay`). Without this, a LAN-only phone that learns a room id could use it.
+			if (known.relay === false && info.viaRelay === true) return null;
 			this.touch(known);
 			return { device: known, newlyPaired: false };
 		}
@@ -171,7 +213,6 @@ export class DeviceStore {
 		if (!entry) return null;
 		// 名额先查：满了就拒绝但不消耗配对码（以前先作废再拒绝，手机看到的是误导人的「已过期或已被使用」）
 		if (this.devices.length >= this.maxDevices) return { refused: "full" };
-		this.otps.delete(key); // 一次性：从这里起无论后面成不成功，这个码都作废
 		const device = {
 			id: fingerprint(pub),
 			name: cleanName(info.name ?? entry.name),
@@ -179,9 +220,16 @@ export class DeviceStore {
 			createdAt: this.now(),
 			lastSeen: this.now(),
 			relay: entry.relay !== false,
+			kind: entry.kind === "computer" || info.kind === "computer" ? "computer" : "phone",
 		};
 		this.devices.push(device);
-		this.#persist();
+		// Save first, then use the code up: a pairing the disk could not record fails without burning it
+		// (audit 2026-12-02), so the same QR works once the disk has room again.
+		if (!this.#save()) {
+			this.devices.pop();
+			return { refused: "storage" };
+		}
+		this.otps.delete(key); // 一次性：配对成功即作废
 		return { device, newlyPaired: true };
 	}
 }

@@ -16,12 +16,19 @@
  * `p2p` (T-43) is listed only while the werift package loaded and `p2p.enabled` is on.
  * Not built yet, and so not listed (the app reserves them): `multi-pc`.
  * `phone-actions` (T-41) is not in FEATURES: it depends on the host, so lib/phone-actions.js adds it through
- * `protocolInfo(extra)` only when its tools are really registered. Add a name here in the same change that ships it.
+ * `protocolInfo(extra)` only when its tools are really registered. `screen-control` (T-99, lib/screen-control.js) works
+ * the same way; the phone shows it only in the website APK built with screen control. Add a name here in the same change that ships it.
  */
 
 export const PROTOCOL = Object.freeze({ min: 1, max: 1 });
 
 export const FEATURES = Object.freeze([
+	// In-session path upgrade: the same encrypted session moves to a better transport (lib/relay/live-upgrade.js).
+	"live-upgrade-v1",
+	// Binary chunks, authenticated checkpoints, SHA-256 verification and idempotent commit receipts.
+	"resumable-upload",
+	// /history?compact=tools-v1: short tool previews, original event detail fetched on expansion.
+	"compact-history",
 	// Persona cards: GET/POST/DELETE /api/persona (T-31).
 	"persona-cards",
 	// Encrypted LAN path: Noise on the LAN bridge port at /v1/lan (T-25). Whether it is on right
@@ -54,6 +61,12 @@ export const FEATURES = Object.freeze([
 	// index, or its literal text scan as a fallback) and returns session ids with one snippet each; nothing is stored
 	// (lib/host-session-search.js). A host without that service answers 503 session-search-unavailable.
 	"session-search",
+	// Search inside one conversation: GET /api/session-find?sessionId=&q= matches message text on the computer and
+	// returns sequence numbers (lib/host-session-find.js). Without it the app searches what it has loaded.
+	"session-find",
+	// Session panel: GET /api/session-info?sessionId= (the host's step and time figures, changed files, whether it can
+	// rename) and POST /api/session-rename (lib/host-session-info.js). What the host cannot give is left out.
+	"session-info",
 	// Toolbox (T-52): GET /api/toolbox/local and /api/toolbox/package?folder= (hand-made tools in this PC's
 	// toolbox folder), GET /api/toolbox/offers/<id> and POST /api/toolbox/offer-result (the agent's
 	// `toolbox_offer_tool`, sent as the SSE frame `toolbox-offer`). The app installs only after the user confirms.
@@ -61,6 +74,13 @@ export const FEATURES = Object.freeze([
 	// Push (T-42): POST /api/push/register {platform, token, environment, keyId, key}; the PC then sends end-to-end
 	// sealed notifications through the Worker while no phone has the app open (lib/phone-push.js).
 	"push",
+	// Keep the computer awake while a task runs (T-106): GET /api/keep-awake, POST /api/keep-awake {enabled}; the
+	// state is also in `capabilities.keepAwake` in /bootstrap (lib/keep-awake.js).
+	"keep-awake",
+	// Wrist replies (T-107): sealed lock-screen answers may be `{type:"message", id, sid, text}` (≤ 500 characters),
+	// `/api/send` takes `via:"wrist"`, and phones that register with `wrist: true` get the reply address on
+	// "needs you" / "done" notifications too. Timeline user messages from a wrist carry `via:"wrist"`.
+	"wrist-reply",
 ]);
 
 /**
@@ -72,6 +92,17 @@ const dynamicFeatures = new Map();
 export const DYNAMIC_FEATURES = Object.freeze([
 	// Direct phone ↔ PC data channel (T-43): needs `p2p.enabled` (on by default) and the werift package.
 	"p2p",
+	// Agent Hub (R5, T-88): `/api/agents*` lists the coding agents on this PC and drives them over ACP. Listed only
+	// while `agentHub.enabled` is on (lib/acp/wire.js); off, those routes answer 404 like any unknown path.
+	"agents",
+	// Delegation (T-93): Hub sessions get the `dsh-team` MCP tools; `GET /api/agents/team` (board, sub-sessions),
+	// `POST /api/agents/stop-tree`, frames `team/board` and `team/delegation`, `parentSessionId` on a sub-session's
+	// frames. Listed while `agentHub.enabled` is on and `agentHub.team` is not false.
+	"agent-delegate",
+	"agent-parallel",
+	// Result card (T-104): the `turn/result` SSE frame at the end of each turn (lib/turn-result.js). Listed only while
+	// `turnResult.enabled` is on (default on); old apps ignore the frame.
+	"turn-result",
 ]);
 export function registerFeature(name) {
 	if (!DYNAMIC_FEATURES.includes(name)) throw new Error(`not a dynamic feature: ${name}`);
@@ -87,6 +118,8 @@ export function registerFeature(name) {
 }
 /** Phone actions (T-41). Reported only when the host took the tool registrations: see lib/phone-actions.js. */
 export const PHONE_ACTIONS_FEATURE = "phone-actions";
+/** Screen control on the site APK (T-99). Reported only when the host took the tools: see lib/screen-control.js. */
+export const SCREEN_CONTROL_FEATURE = "screen-control";
 
 /** Apps older than this can't work with this plugin (none so far). */
 export const MIN_APP_VERSION = "3.0.0";

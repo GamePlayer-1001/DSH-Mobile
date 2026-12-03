@@ -30,8 +30,6 @@ export const SIGNAL_BUDGET = Object.freeze({ frames: 48, frameBytes: 4 * 1024, l
 export const SIGNAL_OVERHEAD = 16 + 5;
 /** The largest encoded message that still fits one relay frame. */
 export const MAX_SIGNAL_JSON = SIGNAL_BUDGET.frameBytes - SIGNAL_OVERHEAD;
-/** The close code the relay uses when a signal connection runs out of budget. */
-export const CLOSE_SIGNAL_BUDGET = 4431;
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();

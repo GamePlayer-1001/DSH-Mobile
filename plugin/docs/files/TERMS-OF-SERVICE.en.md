@@ -1,6 +1,6 @@
 # DSH Mobile - DeepSeek Harness Terms of Service
 
-> Effective date: 2026-11-02 · Last updated: 2026-11-25
+> Effective date: 2026-11-02 · Last updated: 2026-12-01
 > Publisher: Digital Bang Intelligence LLC., 30 N Gould St Ste R, Sheridan, WY 82801, USA · support@claud.ing
 
 ## 1. Agreement
@@ -13,14 +13,14 @@ DSH Mobile is an independent mobile tool for DeepSeek Harness. It is not affilia
 
 We offer two ways to connect:
 
-- **Direct local network (free).** Your phone and computer are on the same trusted local network, or reach each other through a private network you run yourself. No account with us is needed, and content does not pass through our servers.
+- **Direct local network (free).** Your phone and computer are on the same trusted local network, or reach each other through a private network you run yourself. No account with us is needed, and the session connection does not pass through our servers. Optional features such as push notifications and iPhone Live Activity updates use our servers even on a direct connection; see the [Privacy Policy](/en/privacy/).
 - **Public network relay (paid subscription).** When the phone and computer are not on the same network, both connect outbound to a relay server we operate, which forwards end-to-end encrypted ciphertext. This requires an active subscription.
 
 "DeepSeek" and related names belong to their owners and are used only to describe what the app works with.
 
 ## 3. Accounts
 
-A cloud account is optional and is needed only for the subscription (the Public network relay and importing your own persona cards). You can create one with Google or Apple one-tap sign-in; we have no password system of our own.
+A cloud account is optional and is needed only for the subscription (the Public network relay, importing your own persona cards and AI voice calibration). You can create one with Google or Apple one-tap sign-in; we have no password system of our own.
 
 You are responsible for activity under your account and should keep your device and store account secure. If you believe someone else is using your account, contact us. We may suspend or terminate accounts used for abuse, fraud or a breach of these terms.
 
@@ -38,8 +38,9 @@ The project's source code, and the open-source components the app uses, are lice
 - **Refunds.** Refunds are handled by Apple or Google under their policies. We do not process payments directly and cannot issue a refund outside the store.
 - **Restoring purchases.** You can restore a purchase in the app using the same store account.
 - **Deleting your account does not cancel a subscription.** Delete the subscription on the store first, or the store may keep charging you.
-- **What a subscription includes.** An active subscription unlocks the Public network relay and importing your own persona cards (custom persona import). The three built-in persona cards (Workaholic, Life Assistant, Gaming Enthusiast) are free for everyone.
-- **Free features.** Direct local-network connections and the three built-in persona cards do not depend on subscription status.
+- **What a subscription includes.** An active subscription unlocks the Public network relay, importing your own persona cards (custom persona import) and AI voice calibration (next item). The three built-in persona cards (Workaholic, Life Assistant, Gaming Enthusiast) are free for everyone.
+- **AI voice calibration and its monthly cap.** AI voice calibration sends the text of a voice-input draft to our server to correct recognition errors. It requires an active paid subscription (the relay trial does not include it) and is available only once we turn the service on. Each account can use it at most 300 times per calendar month (UTC); the count starts again on the 1st of the next month, and unused uses do not carry over and have no cash value. There is also a limit of 60 per day (UTC) and a per-minute limit. We may change the cap or pause the feature to control cost or prevent abuse, and will update these terms if we lower the cap. Corrections can be wrong; check the text before you send it.
+- **Free features.** Direct local-network connections, voice input on the phone, approvals and replies from notifications and watches, and the three built-in persona cards do not depend on subscription status; using them through the Public network relay still needs a subscription.
 
 ## 6. Public network relay rules
 
@@ -58,6 +59,9 @@ We may rate-limit, suspend or terminate relay access to protect the service, com
 
 - **Your computer and network.** The app reaches a service you run. You are responsible for that computer, for who can reach it, and for keeping the access token and QR code secret. Use the connection only on a trusted network.
 - **Approving tool actions.** When an AI agent asks to run a command or change files and you approve it in the app, the action runs on your computer with your permissions. Read what you approve. We are not responsible for actions you approve.
+- **Approvals from notifications and watches.** Choosing "Allow once" or sending a text reply from a lock-screen notification or a watch (Apple Watch or Wear OS) has the same effect as approving or sending in the phone app: the action runs on your computer with your permissions, and you are responsible for it. The wrist shows only a summary; if you cannot see enough or are unsure, check on the phone or computer before deciding. Anyone who can use your unlocked phone or watch may answer for you, so set a screen lock. Delivery depends on networks, operating systems and third-party push services, and we do not promise that every answer arrives, or arrives in time.
+- **Screen control.** Only the Android app downloaded from this website that includes it offers screen control. After you agree, it lets the agent on your computer read and operate your phone's screen. Use it only when you are willing for the agent to see what is on the screen; you can stop it at any time, and you are responsible for the results of what you allow. Do not use it to get around the terms of other apps or services.
+- **Other coding agents.** If you turn on multi-agent in the desktop plugin, the agents you connect are provided by their own makers under their terms and fees. You install them yourself and make sure you are allowed to use them; we do not provide, sell or sublicense access to any agent.
 - **AI output.** Responses generated through DeepSeek Harness and its model providers can be wrong, incomplete or unsafe. Review them before relying on them or running anything they suggest.
 - **Persona cards you import.** A persona card is a JSON file you choose to import. You are responsible for its content and for having the right to use it; we do not review imported cards. The DSH Mobile plugin stores them on your computer, and their text is sent to the AI model as the assistant's persona in your sessions. It goes to whichever model provider your DeepSeek Harness uses, not to us.
 - **Tools you make or install.** A tool in the Toolbox tab that you install from your computer is made by you, or by an AI agent at your request, not by us. You are responsible for its content and for having the right to use it; we do not review, host or distribute such tools, and they are not shared with other users. Tools run in a sandbox without network access or access to your other data (see the Privacy Policy), but you should install only tools you trust, and we are not responsible for what a tool you install shows or calculates.
@@ -65,7 +69,7 @@ We may rate-limit, suspend or terminate relay access to protect the service, com
 
 ## 8. Privacy
 
-Direct local-network connections do not pass through our servers. After cloud sign-in we process account identifiers, subscription records and relay connection metadata; the relay forwards ciphertext only. The details are in the [Privacy Policy](/en/privacy/).
+The session connection of a direct local-network setup does not pass through our servers. After cloud sign-in we process account identifiers, subscription records, relay connection metadata and the number of AI voice calibrations; the relay forwards ciphertext only; push notifications pass through our server only in encrypted form; iPhone Live Activity updates and AI voice calibration text are not end-to-end encrypted on the way through our server, and we do not store them. The details are in the [Privacy Policy](/en/privacy/).
 
 ## 9. Intellectual property
 

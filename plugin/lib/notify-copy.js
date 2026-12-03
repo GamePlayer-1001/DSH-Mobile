@@ -30,15 +30,15 @@ export const NOTIFY_KINDS = /** @type {const} */ ([
 export function kindLabelOf(kind) {
   return (
     {
-      completed: "✅ 任务完成",
-      "needs-answer": "⚠ 需要你回答",
-      failed: "❌ 任务失败",
-      balance: "💰 余额提醒",
+      completed: "任务完成",
+      "needs-answer": "需要你回答",
+      failed: "任务失败",
+      balance: "余额提醒",
       // 主动提醒（v3.4.0，P0-5/P0-6）：它自己想起来要说的事——有东西卡着没回、
       // 有约定到期。与「任务完成」的区别是：完成是事件的回声，提醒是它主动开口。
-      reminder: "🔔 有个事要你知道",
+      reminder: "有个事要你知道",
       // T-15 休息提醒（§5.7, D10）：只讲工作时长，不讲感情，不讲连续打卡。
-      break: "☕ 休息提醒",
+      break: "休息提醒",
     }[kind] ?? String(kind)
   );
 }

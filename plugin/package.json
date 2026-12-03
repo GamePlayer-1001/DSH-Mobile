@@ -1,6 +1,6 @@
 {
   "name": "@dsh-mobile/mobile-remote",
-  "version": "3.5.1",
+  "version": "3.6.0",
   "description": "DSH Mobile：把 DeepSeek Harness 变成随身控制台——手机远程发消息派活、看进度、收通知、审批决策、管理会话；配套 Flutter App（Android、iPhone / iPad）",
   "homepage": "https://dsh.claud.ing/",
   "repository": {
@@ -14,6 +14,10 @@
   },
   "type": "module",
   "main": "lib/index.js",
+  "icon": "assets/plugin-icon.png",
+  "bin": {
+    "dsh-mobile-agents": "lib/acp/cli.js"
+  },
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
@@ -22,12 +26,13 @@
   "files": [
     "lib",
     "cordis.patch.yml",
-    "docs/PRIVACY-POLICY.md",
-    "docs/PRIVACY-POLICY.en.md",
-    "docs/TERMS-OF-SERVICE.md",
-    "docs/TERMS-OF-SERVICE.en.md",
-    "docs/SUPPORT.md",
-    "docs/USER-GUIDE.zh-CN.md",
+    "assets/plugin-icon.png",
+    "docs/files/PRIVACY-POLICY.md",
+    "docs/files/PRIVACY-POLICY.en.md",
+    "docs/files/TERMS-OF-SERVICE.md",
+    "docs/files/TERMS-OF-SERVICE.en.md",
+    "docs/files/SUPPORT.md",
+    "docs/files/USER-GUIDE.zh-CN.md",
     "README.md",
     "FAQ.md",
     "LICENSE"
