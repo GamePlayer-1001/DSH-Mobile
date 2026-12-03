@@ -55,6 +55,18 @@ const REPLAY_IGNORED_TYPES = new Set([
  *  历史、实时与 /event-detail 三处同时收口（不逐个登记类型名，避免新增 provider 时漏登记）。 */
 const LLM_REQUEST_TYPE_PATTERN = /(?:^|[/-])llm-request$/;
 
+/**
+ * T-107: ids of user messages sent from a wrist (watch notification, watch app) or a lock-screen text reply, so the
+ * app can mark them "from watch". In memory only and bounded; the host's `source.via` is used when it keeps it.
+ */
+const WRIST_MESSAGE_IDS = new Set();
+export function markWristMessage(id) {
+	if (typeof id !== "string" || id === "") return;
+	WRIST_MESSAGE_IDS.add(id);
+	if (WRIST_MESSAGE_IDS.size > 500) WRIST_MESSAGE_IDS.delete(WRIST_MESSAGE_IDS.values().next().value);
+}
+export const isWristMessage = (message) => message?.source?.via === "wrist" || WRIST_MESSAGE_IDS.has(message?.id);
+
 export const isTimelineRecord = (event) => Boolean(
 	event
 	&& typeof event.type === "string"
@@ -291,11 +303,28 @@ export function sniffImageType(data) {
 	return null;
 }
 
+/** Most files one `present` call hands over that reach the phone (the tool's own ceiling is 8 by default). */
+export const MAX_PRESENTED_FILES = 20;
+
+/** The `present` tool's file list: well-formed paths only, each with its short description. */
+function presentedFiles(list) {
+	if (!Array.isArray(list)) return [];
+	const out = [];
+	for (const file of list) {
+		const path = file?.path;
+		if (typeof path !== "string" || path.trim() === "" || path.length > 4096) continue;
+		const description = typeof file.description === "string" ? file.description.trim() : "";
+		out.push({ path, ...(description ? { description: clampText(description, 300) } : {}) });
+		if (out.length >= MAX_PRESENTED_FILES) break;
+	}
+	return out;
+}
+
 /**
  * 把 SessionEvent 转成移动端摘要（docs/CONSOLIDATED-DOCUMENTATION.en.md Part 03 §3.6）。
  * 返回 { seq, type, data?, detail? }；未识别类型保留 type/seq，详情按需读取。
  */
-function summarizeEventCore(event) {
+function summarizeEventCore(event, { compactTools = false } = {}) {
 	const { seq, type, data } = event;
 	// review：内核实参可能缺 data（防御，避免 TypeError 打崩事件发射器）
 	if (data === undefined) return { seq, type };
@@ -311,7 +340,7 @@ function summarizeEventCore(event) {
 					messageId: message.id,
 					// v3.0.0(热修 07)：user 摘要文本不再掺「[图片]」占位——图片由 images[] 图卡渲染，
 					// 客户端不再需要剥离占位（剥离会误删用户手打的 [图片]，见 Codex review）。
-					text: clampText(blocksToText(message.content, { imagePlaceholder: false }), 2000),
+					text: compactTools ? blocksToText(message.content, { imagePlaceholder: false }) : clampText(blocksToText(message.content, { imagePlaceholder: false }), 2000),
 					// v3.1.4（issue #12）：来源标记——内核 `createUserMessage({ source })` 区分
 					// 真人发言（kind: "user"）与系统注入（plugin / agent-instructions / tool / …）。
 					// App 据此把注入渲染成**可折叠块**，而不是当普通气泡铺满屏幕；
@@ -319,6 +348,7 @@ function summarizeEventCore(event) {
 					...(typeof message.source?.kind === "string" && message.source.kind !== ""
 						? { sourceKind: message.source.kind }
 						: {}),
+					...(isWristMessage(message) ? { via: "wrist" } : {}),
 					...(images.length ? { images } : {}),
 					...(files.length ? { files } : {}),
 				},
@@ -413,7 +443,7 @@ function summarizeEventCore(event) {
 					callId,
 					...(resultName ? { name: resultName } : {}),
 					isError,
-					text: clampText(text, 2000),
+					text: clampText(text, compactTools && !isError ? 512 : 2000),
 					...(images.length ? { images: images.slice(0, 20) } : {}),
 				},
 			};
@@ -433,6 +463,12 @@ function summarizeEventCore(event) {
 					})),
 				},
 			};
+		}
+		// DSH's `present` tool: the files the agent hands to the user. Paths and descriptions only; the phone
+		// reads the bytes through /files, which refuses protected paths as for any other file.
+		case "deliverables/presented": {
+			const files = presentedFiles(data?.files);
+			return files.length ? { seq, type, data: { turn: data.turn, callId: data.callId, files } } : { seq, type };
 		}
 		case "turn/start":
 			return { seq, type, data: { turn: data.turn } };
@@ -478,8 +514,8 @@ export function detailEventFor(event) {
  * 移动端事件摘要：保留轻量 data，同时声明可通过 seq 读取无损详情。
  * 老客户端只会忽略新增的 detail 字段，保持向后兼容。
  */
-export function summarizeEvent(event) {
-	const core = summarizeEventCore(event);
+export function summarizeEvent(event, options = {}) {
+	const core = summarizeEventCore(event, options);
 	// 轨迹视图（T-47）：宿主事件自带毫秒时间戳 `time`，原样带出；缺失/非有限数则不下发。
 	const summary = typeof event?.time === "number" && Number.isFinite(event.time) && event.time > 0
 		? { ...core, time: Math.round(event.time) }
@@ -491,6 +527,6 @@ export function summarizeEvent(event) {
 	if (!isTimelineRecord(event) || !isDetailVisibleType(event.type)) return summary;
 	return {
 		...summary,
-		detail: { available: true, seq: event.seq, ...detailTextCharsHint(event) },
+		detail: { available: true, seq: event.seq, ...detailTextCharsHint(event), ...(options.compactTools && event.type === "tool/result" && core.data?.isError !== true ? { compact: true } : {}) },
 	};
 }

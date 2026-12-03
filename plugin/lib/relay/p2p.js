@@ -21,6 +21,7 @@
  *   bye                                either side: no P2P (PC: werift missing / busy / failed)
  */
 import { registerFeature } from "../protocol.js";
+import { IceCandidateBudget } from "./ice-budget.js";
 
 export const P2P_LABEL = "dsh";
 export const DEFAULT_STUN = Object.freeze(["stun:stun.cloudflare.com:3478"]);
@@ -36,6 +37,35 @@ const loadWerift = () => import("werift");
  * between the relay and coturn and picks by that name (relay/hk/haproxy.cfg). werift takes one name for all TLS
  * TURN servers, which is what dsh-cloud issues (one `turns:` host).
  */
+/**
+ * Audit 2026-12-02: the TURN host names an offer's `ice` may name. The phone gets its TURN servers from our cloud
+ * (relay/cloudflare/src/turn.js, TURN_URLS: hk-turn / hk-relay under dsh.claud.ing); anything else in an offer
+ * would make this PC open connections to a host the phone picked (another LAN machine, an arbitrary port), so it
+ * is dropped. A name matches itself or any name under it. STUN from the phone is dropped too: the PC has its own.
+ */
+export const TURN_HOSTS = Object.freeze(["dsh.claud.ing"]);
+const TURN_URL_HOST_RE = /^turns?:([A-Za-z0-9.-]+)(?::\d{1,5})?(?:\?transport=(?:udp|tcp))?$/;
+
+/** The offer's ice servers this PC will use: only `turn:`/`turns:` URLs whose host is one of [hosts] (or under one). */
+export function offerIceServers(list, hosts = TURN_HOSTS) {
+	if (!Array.isArray(list)) return [];
+	const allowed = hosts.map((h) => String(h).toLowerCase().replace(/^\.+/, "")).filter(Boolean);
+	const hostOk = (u) => {
+		const m = TURN_URL_HOST_RE.exec(u);
+		if (!m) return false;
+		const host = m[1].toLowerCase();
+		if (/^[\d.]+$/.test(host)) return false;
+		return allowed.some((a) => host === a || host.endsWith(`.${a}`));
+	};
+	const out = [];
+	for (const s of list) {
+		const urls = (typeof s?.urls === "string" ? [s.urls] : Array.isArray(s?.urls) ? s.urls : []).filter((u) => typeof u === "string" && hostOk(u));
+		if (urls.length === 0) continue;
+		out.push({ ...s, urls });
+	}
+	return out;
+}
+
 export function turnTlsServername(iceServers) {
 	for (const s of iceServers) {
 		for (const u of typeof s?.urls === "string" ? [s.urls] : (s?.urls ?? [])) {
@@ -46,13 +76,24 @@ export function turnTlsServername(iceServers) {
 	return undefined;
 }
 
-/** A WebSocket-shaped view of a DataChannel — only what DirectLink in ./connector.js uses. */
+/**
+ * A WebSocket-shaped view of a DataChannel — only what DirectLink in ./connector.js uses.
+ * A slow channel is not a dead one: it is closed when nothing drains for `stallMs`. The queue bounds are
+ * only a memory backstop above what mux flow control can have in flight (32 streams x 256 KiB).
+ */
 export class ChannelSocket {
-	constructor(channel, { onClose } = {}) {
+	constructor(channel, { onClose, maxQueuedBytes = 16 * 1024 * 1024, maxQueuedFrames = 32_768, highWater = 512 * 1024, stallMs = 10_000, now = () => performance.now(), setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
 		this.channel = channel;
 		this.readyState = 1;
 		this.handlers = { message: [], close: [] };
 		this.onClose = onClose;
+		this.queue = [];
+		this.queuedBytes = 0;
+		this.sentBytes = 0;
+		this.deliveredBytes = 0;
+		Object.assign(this, { maxQueuedBytes, maxQueuedFrames, highWater, stallMs, now, setTimer, clearTimer });
+		this.progressAt = now();
+		this.timer = null;
 		channel.onMessage.subscribe((data) => {
 			if (this.readyState === 1) for (const h of this.handlers.message) h(typeof data === "string" ? data : new Uint8Array(data));
 		});
@@ -65,12 +106,37 @@ export class ChannelSocket {
 	}
 	send(data) {
 		if (this.readyState !== 1) return false;
-		try {
-			this.channel.send(typeof data === "string" ? data : Buffer.from(data));
-			return true;
-		} catch {
+		const size = typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
+		if (this.queuedBytes + size > this.maxQueuedBytes || this.queue.length >= this.maxQueuedFrames) {
+			this.close(1006);
 			return false;
 		}
+		if (this.timer === null) this.progressAt = this.now();
+		this.queue.push({ data: typeof data === "string" ? data : Buffer.from(data), size });
+		this.queuedBytes += size;
+		this.#drain();
+		return this.readyState === 1;
+	}
+	#drain() {
+		if (this.readyState !== 1) return;
+		try {
+			const pending = () => this.channel.bufferedAmount ?? 0;
+			const delivered = this.sentBytes - pending();
+			if (delivered > this.deliveredBytes) { this.deliveredBytes = delivered; this.progressAt = this.now(); }
+			while (this.queue.length && pending() <= this.highWater) {
+				const item = this.queue.shift();
+				this.queuedBytes -= item.size;
+				this.channel.send(item.data);
+				if (this.readyState !== 1) return;
+				this.sentBytes += item.size;
+			}
+			if (!this.queue.length && pending() === 0) { this.progressAt = this.now(); return; }
+			if (this.now() - this.progressAt >= this.stallMs) { this.close(1006); return; }
+			if (this.timer === null) {
+				this.timer = this.setTimer(() => { this.timer = null; this.#drain(); }, 50);
+				this.timer?.unref?.();
+			}
+		} catch { this.close(1006); }
 	}
 	close(code = 1000) {
 		if (this.readyState !== 1) return;
@@ -84,6 +150,10 @@ export class ChannelSocket {
 	#closed(code) {
 		if (this.readyState === 3) return;
 		this.readyState = 3;
+		if (this.timer !== null) this.clearTimer(this.timer);
+		this.timer = null;
+		this.queue.length = 0;
+		this.queuedBytes = 0;
 		for (const h of this.handlers.close) h(code);
 		this.onClose?.(code);
 	}
@@ -99,7 +169,7 @@ class Attempt {
 		this.disposed = false;
 		this.answerSent = false;
 		this.pending = [];
-		this.sent = 0;
+    this.candidateBudget = new IceCandidateBudget(MAX_LOCAL_CANDIDATES);
 		this.chain = Promise.resolve();
 		this.timer = setTimeout(() => {
 			if (!this.opened) this.dispose("no data channel in time");
@@ -127,7 +197,7 @@ class Attempt {
 		const { RTCPeerConnection } = werift;
 		const iceServers = [...this.host.iceServers, ...extraIce];
 		const servername = turnTlsServername(iceServers);
-		const pc = (this.pc = new RTCPeerConnection({ iceServers, stunGatherTimeout: this.host.timing.stunGatherSec, iceUseDefaultStunServer: false, ...(servername ? { turnTlsOptions: { servername } } : {}) }));
+		const pc = (this.pc = new RTCPeerConnection({ iceServers, stunGatherTimeout: this.host.timing.stunGatherSec, iceUseDefaultStunServer: false, iceUseIpv4: true, iceUseIpv6: true, ...(servername ? { turnTlsOptions: { servername } } : {}) }));
 		pc.onIceCandidate.subscribe((c) => this.#local(c));
 		pc.connectionStateChange.subscribe((s) => {
 			if (s === "failed" || s === "closed") this.dispose(`connection ${s}`);
@@ -147,11 +217,14 @@ class Attempt {
 	#local(c) {
 		if (this.disposed) return;
 		if (!this.answerSent) return void this.pending.push(c);
-		if (c === undefined || c === null) return void this.peer.send({ k: "ice", cand: null });
-		if (this.sent >= MAX_LOCAL_CANDIDATES) return;
-		this.sent++;
+		if (c === undefined || c === null) {
+      if (this.candidateBudget.ended) return;
+      for (const cand of this.candidateBudget.finish()) this.peer.send({ k: "ice", cand });
+      return void this.peer.send({ k: "ice", cand: null });
+    }
 		const { candidate, sdpMid, sdpMLineIndex } = c.toJSON ? c.toJSON() : c;
-		this.peer.send({ k: "ice", cand: { candidate, sdpMid, sdpMLineIndex } });
+    const cand = { candidate, sdpMid, sdpMLineIndex };
+    if (this.candidateBudget.offer(cand)) this.peer.send({ k: "ice", cand });
 	}
 	#channel(ch) {
 		if (ch.label !== P2P_LABEL || this.channel) return void ch.close();
@@ -185,8 +258,9 @@ export class P2pHost {
 	 * @param {{ connector:object, importer?:()=>Promise<object>, stun?:string[], log?:(m:string)=>void, timing?:object,
 	 *           feature?:boolean }} o  `feature` = register `p2p` in lib/protocol.js once werift loaded (default true).
 	 */
-	constructor({ connector, importer = loadWerift, stun = DEFAULT_STUN, log = () => {}, timing = {}, feature = true }) {
+	constructor({ connector, importer = loadWerift, stun = DEFAULT_STUN, log = () => {}, timing = {}, feature = true, turnHosts = TURN_HOSTS }) {
 		this.connector = connector;
+		this.turnHosts = turnHosts;
 		this.importer = importer;
 		this.iceServers = stun.length > 0 ? [{ urls: [...stun] }] : [];
 		this.log = log;
@@ -253,6 +327,8 @@ export class P2pHost {
 			a.bye();
 			return a.dispose("werift unavailable");
 		}
-		a.run(() => a.offer(sdp, this.werift, ice));
+		const ours = offerIceServers(ice, this.turnHosts);
+		if (Array.isArray(ice) && ours.length < ice.length) this.log(`p2p: 忽略手机提供的 ${ice.length - ours.length} 个非本服务的 ICE 服务器`);
+		a.run(() => a.offer(sdp, this.werift, ours));
 	}
 }

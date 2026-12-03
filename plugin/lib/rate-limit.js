@@ -31,11 +31,18 @@ export function createLoginRateLimiter(overrides) {
 		}
 		b.count++;
 		if (b.count >= rateLimitCfg.maxFailures) b.blockedUntil = now + rateLimitCfg.blockMs;
-		// 防内存膨胀：超过 512 个来源时清掉最旧的一半
+		// 防内存膨胀（T-83）：超过 512 个来源时先清窗口已过期且未被封锁的桶；仍超限才清最旧的，
+		// 且尽量不动正在封锁中的桶（否则 513 个来源的攻击者能把别人的封锁挤掉）。
+		if (rateBuckets.size > 512) {
+			for (const [k, v] of rateBuckets) {
+				const blocked = v.blockedUntil !== undefined && now < v.blockedUntil;
+				if (!blocked && now - v.windowStart >= rateLimitCfg.windowMs) rateBuckets.delete(k);
+			}
+		}
 		if (rateBuckets.size > 512) {
 			const oldest = [...rateBuckets.entries()]
-				.sort((x, y) => x[1].windowStart - y[1].windowStart)
-				.slice(0, 256)
+				.sort((x, y) => (x[1].blockedUntil !== undefined && now < x[1].blockedUntil) - (y[1].blockedUntil !== undefined && now < y[1].blockedUntil) || x[1].windowStart - y[1].windowStart)
+				.slice(0, rateBuckets.size - 256)
 				.map(([k]) => k);
 			for (const k of oldest) rateBuckets.delete(k);
 		}

@@ -7,10 +7,10 @@
  *
  * 设计依据见 docs/CONSOLIDATED-DOCUMENTATION.en.md Part 01 ~ Part 04。
  */
-import { protocolInfo } from "./protocol.js"; import { createPhoneActions } from "./phone-actions.js"; import { attachLiveActivity } from "./live-activity.js"; import { PHONE_PUSH_KINDS, attachPushAnswers, createPhonePush, phoneActionText, replyTarget, workerEndpoint } from "./phone-push.js";
+import { protocolInfo, registerFeature } from "./protocol.js"; import { createTurnTracker, dshEventAdapter, summaryText } from "./turn-result.js"; import { createPhoneActions } from "./phone-actions.js"; import { createScreenControl } from "./screen-control.js"; import { attachLiveActivity } from "./live-activity.js"; import { answerOnlyQuestion, createWristSeen, createWristSender } from "./wrist-reply.js"; import { PHONE_PUSH_KINDS, attachPushAnswers, createPhonePush, phoneActionText, replyTarget, workerEndpoint } from "./phone-push.js";
 import { networkInterfaces, hostname } from "node:os";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { ftruncateSync, mkdirSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, sep, resolve } from "node:path";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { performance } from "node:perf_hooks";
@@ -31,17 +31,20 @@ import { createGitReadService } from "./git-read-service.js";
 import { createLoginRateLimiter } from "./rate-limit.js";
 import { RPC_ENDPOINT_RENAMES, RPC_PAYLOAD_ADAPTER, RPC_STREAM_METHODS, projectionOf } from "./rpc-adapter.js";
 import { guardRes, sendJson, sendError, readBody, requireGet } from "./http-util.js";
+import { createPlainLanPolicy, PLAIN_REFUSED_DETAIL } from "./lan-plaintext.js";
 import { AUTO as AUTO_TOKEN, effectiveAuthSetting, mobileRemoteStateDir, resolveAuthToken, resolveLanBridgeEnabled, resolveLanBridgePort, formatConnectionBanner } from "./auto-config.js";
 import { loadOrCreateIdentity, loadRetiredIdentities } from "./relay/identity.js";
 import { DeviceStore } from "./relay/devices.js";
+import { createResumableUploads } from "./resumable-upload.js";
 import { RelayConnector } from "./relay/connector.js"; import { P2pHost } from "./relay/p2p.js";
-import { createRelayDemand } from "./relay/on-demand.js";
+import { createRelayDemand } from "./relay/on-demand.js"; import { createOfflineWatch } from "./relay/offline-watch.js";
 import { createHttpReplayer } from "./relay/serve.js";
 import { isAllowedRelayUrl } from "./relay/pairing.js";
 import { acceptWebSocket, rejectUpgrade } from "./relay/ws-server.js";
 
 export { Config, DEFAULT_ENUMERATION_BUDGET_MS, DEFAULT_WARM_UP_TITLE_BUDGET_MS } from "./config.js";
 import { DEFAULT_ENUMERATION_BUDGET_MS, DEFAULT_WARM_UP_TITLE_BUDGET_MS } from "./config.js";
+import { advertisedIpv4, localIpv4 } from "./net-interfaces.js";
 import { FILE_RANGE_CAPABILITIES, clampText, mapBounded, normalizeServerPath, orderQrAddresses, pruneReceiptMap, receiptExpired, redactPathText, requestAbort, requestHeaderText, validateQuestionAnswers } from "./api-helpers.js";
 import { capabilityState, firstRootAgent, hostPeerSource, jobsCallerFor, jobsNeedsSessionId, readSettingsSection, readSettingsSectionStrict, wireStreamTakesControl } from "./host-compat.js";
 import { pushToChannel as deliverPush } from "./push.js";
@@ -49,9 +52,11 @@ import { createProactiveScheduler } from "./proactive.js";
 import { CHATTING_MS, DEFAULT_IDLE_MS, isUserIdle, pickMaterial } from "./proactive-material.js";
 import { createReminderRoutes, createReminderStore } from "./reminders.js";
 import { createBreakReminder, isUserActivityEvent } from "./break-reminder.js";
+import { createKeepAwake, hubTurnsRunning, jobsRunning } from "./keep-awake.js";
+import { computerMayAsk } from "./peer/computer-access.js";
 import { kindLabelOf, notifyBody, notifyHeadline, parseHm, shouldSuppressForQuietHours } from "./notify-copy.js";
 import { compareSessionsForList, latestMessageTimeOf, planMessageTimePrune } from "./session-list.js";
-import { EVENT_TIMELINE_CAPABILITIES, blocksToText, detailEventFor, isDetailVisibleType, isLiveTimelineRecord, isTimelineRecord, isVisibleConversationMessage, summarizeEvent } from "./timeline.js";
+import { EVENT_TIMELINE_CAPABILITIES, blocksToText, detailEventFor, isDetailVisibleType, isLiveTimelineRecord, isTimelineRecord, isVisibleConversationMessage, markWristMessage, summarizeEvent } from "./timeline.js";
 import { SEEDED_PREFIX_ERROR_MESSAGE, classifyTurnOutlineReadError, createTurnOutlineQueue, raceWithDeadline, turnOutlineCapabilityOf, turnOutlineStateOf } from "./turn-outline.js";
 import { handleAppStateRoutes } from "./routes/app-state.js";
 import { handleBackupRoutes } from "./routes/backup.js";
@@ -67,7 +72,7 @@ import { handleDiagnosticsRoutes } from "./routes/diagnostics.js";
 import { handleFilesRoutes } from "./routes/files.js";
 import { handleAgentsRoutes } from "./routes/agents.js";
 import { handleHostServicesRoutes } from "./routes/host-services.js"; // plan appendix D #12 / #6 / #13
-import { handleToolboxRoutes } from "./routes/toolbox.js";
+import { handleToolboxRoutes } from "./routes/toolbox.js"; import { handleAgentHubRoutes } from "./routes/agent-hub.js"; import { createAgentHub } from "./acp/wire.js"; // R5 Agent Hub (T-88–T-90)
 import { createToolbox } from "./toolbox.js";
 import { runRouteGroups } from "./routes/route-groups.js";
 export { codexProxyUrl } from "./account-usage-query.js";
@@ -93,7 +98,7 @@ const ROUTE_GROUPS = [
 	handleDiagnosticsRoutes,
 	handleFilesRoutes,
 	handleAgentsRoutes, handleHostServicesRoutes,
-	handleToolboxRoutes,
+	handleToolboxRoutes, handleAgentHubRoutes,
 ];
 
 /** Cordis 插件名（cordis.patch.yml 中按此 id 引用）。 */
@@ -156,7 +161,7 @@ function installAssistantContext(ctx, getPrefs, getCard) {
  */
 export function isDesktopOnlyApiPath(pathname, apiPrefix) {
 	const rest = String(pathname).slice(String(apiPrefix).length);
-	if (rest === "/qr-config" || rest.startsWith("/relay/")) return true;
+	if (rest === "/qr-config" || rest === "/agent-hub/setting" || rest.startsWith("/relay/")) return true;
 	let decoded = rest;
 	try {
 		decoded = decodeURIComponent(rest);
@@ -164,7 +169,7 @@ export function isDesktopOnlyApiPath(pathname, apiPrefix) {
 		/* keep the raw form */
 	}
 	const folded = decoded.toLowerCase().replace(/\/+/g, "/");
-	return folded.includes("qr-config") || folded.startsWith("/relay/") || folded === "/relay";
+	return folded.includes("qr-config") || folded.includes("agent-hub/setting") || folded.startsWith("/relay/") || folded === "/relay";
 }
 
 export function apply(ctx, configInput) {
@@ -203,6 +208,7 @@ export function apply(ctx, configInput) {
 	const basePath = config.path;
 	// 状态目录：与口令（auto-config）、中继身份同一个根，统一遵守 DSH_HOME（默认 ~/.dsh/mobile-remote）。
 	const STATE_DIR = mobileRemoteStateDir();
+	const uploads = createResumableUploads(ctx, STATE_DIR);
 	// ── 长期记忆（v3.3.0，T7）─────────────────────────────────────────────
 	// 懒加载 + 默认关闭：配置没开时完全不碰磁盘，也不创建 memory.db。
 	// 打开后仍然只有本机文件，不经过任何服务器。
@@ -269,6 +275,7 @@ export function apply(ctx, configInput) {
 			return [];
 		}
 	};
+	let hubForKeepAwake = null; const keepAwake = createKeepAwake({ dir: STATE_DIR, configEnabled: config.keepAwake?.enabled, isRunning: () => runningSessions().length > 0 || jobsRunning(ctx) || hubTurnsRunning(hubForKeepAwake), logger: ctx.logger }); // T-106; F8: Agent Hub turns too (the hub is created further down)
 	const reminderStore = createReminderStore({ dir: STATE_DIR });
 	const proactive = createProactiveScheduler({
 		dir: STATE_DIR,
@@ -433,6 +440,7 @@ export function apply(ctx, configInput) {
 		if (!timingSafeEqual(given, relayTokenHash)) return null;
 		return value.slice(sep + 1) || null;
 	};
+	const isComputerDevice = (req) => relayPeerOf(req) !== null && (relay?.devices?.kindOf?.(relayPeerOf(req)) ?? "phone") !== "phone"; // D23
 	let lanServer = null;
 	// 实际监听成功才算可用（绑定失败时 QR/地址回退回环，不指向死端口）
 	let lanBridgeListening = false;
@@ -447,7 +455,7 @@ export function apply(ctx, configInput) {
 		// why a phone cannot connect and how to change that. Other devices get 401 (see the auth gate below).
 		ctx.logger.warn(
 			"mobile-remote: authToken 为空，且服务只有本机可达（没有 LAN 桥、中继和 trustedHosts）：只接受本机请求，其他设备会收到 401，手机目前连不上。" +
-				"要让手机连接，请删掉空的 authToken（沿用默认的 \"@auto\" 会自动生成口令），或打开 lanBridge / relay（见 docs/USER-GUIDE.zh-CN.md「安全须知」）" +
+				"要让手机连接，请删掉空的 authToken（沿用默认的 \"@auto\" 会自动生成口令），或打开 lanBridge / relay（见 docs/files/USER-GUIDE.zh-CN.md「安全须知」）" +
 				" / authToken is empty and only this computer can reach the server: other devices get 401 and phones cannot connect yet." +
 				" Remove the empty authToken (the default \"@auto\" generates one) or enable lanBridge / relay to connect a phone",
 		);
@@ -796,7 +804,7 @@ export function apply(ctx, configInput) {
 								...(Array.isArray(m.images) && m.images.length > 0
 									? { images: m.images.filter((im) => im && typeof im?.data === "string" && typeof im?.mediaType === "string") }
 									: {}),
-								at: Number(m.at) || 0,
+								at: Number(m.at) || 0, ...(m.via === "wrist" ? { via: "wrist" } : {}), // T-107
 							})));
 					}
 				}
@@ -922,7 +930,7 @@ export function apply(ctx, configInput) {
 				);
 			} else {
 				try {
-					const message = createUserMessage({ content: [{ type: "text", text: h.text }], source: { kind: "user" } });
+					const message = createUserMessage({ content: [{ type: "text", text: h.text }], source: h.via === "wrist" ? { kind: "user", via: "wrist" } : { kind: "user" } }); if (h.via === "wrist") markWristMessage(message.id); // T-107
 					agent.followup(message);
 				} catch (err) {
 					ctx.logger.warn(`mobile-remote: 释放排队消息失败，保留待下次(${sessionId}): ${err?.message ?? err}`);
@@ -1301,7 +1309,7 @@ export function apply(ctx, configInput) {
 	};
 	// `fixedTitle` (T-15): a notification that belongs to no session (sessionId "") brings its own
 	// title; there is no session title to look up or wait for.
-	const pushNotification = async (sessionId, kind, detail, { fixedTitle } = {}) => {
+	const pushNotification = async (sessionId, kind, detail, { fixedTitle, result } = {}) => {
 		const sessions = ctx.get("sessions");
 		let session = sessions?.get(sessionId);
 		let title = fixedTitle ?? notifyTitle(sessionId, session);
@@ -1316,7 +1324,7 @@ export function apply(ctx, configInput) {
 		// v2.7.2：通知改由"真结束"判定驱动（见 armDone），每条通知独立成条、
 		// 互不合并、不覆盖已读；id 带随机后缀防同毫秒碰撞（review）
 		const id = `${sessionId}:${kind}:${now}:${Math.random().toString(36).slice(2, 8)}`;
-		notifStore.set(id, { id, kind, sessionId, title, detail, time: now });
+		notifStore.set(id, { id, kind, sessionId, title, detail, time: now, ...(result ? { result } : {}) }); // T-104
 		if (notifStore.size > NOTIF_MAX) {
 			const oldest = [...notifStore.keys()].sort((a, b) => notifStore.get(a).time - notifStore.get(b).time)[0];
 			notifStore.delete(oldest);
@@ -1326,7 +1334,7 @@ export function apply(ctx, configInput) {
 		// 通知变化即时广播：移动端铃铛角标/通知页实时刷新（v2.7 修复：之前仅重连/下拉才拉取）
 		broadcast({ type: "notifications/changed" });
 		// v2.7.2：通知帧直推 SSE——悬浮球/App 渲染与通知中心同源（悬浮球不再自行按轮次弹）
-		broadcast({ type: "mobile/notify", notification: { id, kind, sessionId, title, detail, time: now } });
+		broadcast({ type: "mobile/notify", notification: { id, kind, sessionId, title, detail, time: now, ...(result ? { result } : {}) } }); // T-104: `result` lets the app word the summary
 	};
 
 	// ── 推送桥：多通道（serverchan / ntfy / bark / generic） ──
@@ -1409,7 +1417,7 @@ export function apply(ctx, configInput) {
 	// 走两条通道都会触发 needs-answer，避免通知中心出现同事件两条。
 	const lastNeedsAnswerAt = new Map(); // sessionId -> last notify time
 	const NEEDS_ANSWER_DEDUP_MS = 10_000;
-	const notifyNeedsAnswer = (sessionId, detail, ask) => {
+	const notifyNeedsAnswer = (sessionId, detail, ask, title) => { // title: a Hub session's (DSH looks its own up)
 		const now = Date.now();
 		const last = lastNeedsAnswerAt.get(sessionId) ?? 0;
 		if (now - last < NEEDS_ANSWER_DEDUP_MS) return false; // 已发过，跳过
@@ -1421,7 +1429,7 @@ export function apply(ctx, configInput) {
 		});
 		const sessions = ctx.get("sessions");
 		const sess = sessions?.get(sessionId);
-		void pushSend("needs-answer", sessionId, notifyTitle(sessionId, sess), detail, ask).catch((err) => {
+		void pushSend("needs-answer", sessionId, title || notifyTitle(sessionId, sess), detail, ask).catch((err) => {
 			// review：浮动 promise 兜底——失败只记日志，不冒泡
 			ctx.logger.warn(`mobile-remote: pushSend 失败（${sessionId}）：${err?.message ?? err}`);
 		});
@@ -1503,10 +1511,10 @@ export function apply(ctx, configInput) {
 				const sessions = ctx.get("sessions");
 				const session = sessions?.get(sessionId);
 				// v3.1.5 S4：同 notifyNeedsAnswer——async 不 await 必须挂 catch（否则 unhandledRejection 崩进程）
-				void pushNotification(sessionId, pending.kind, pending.detail).catch((err) => {
+				const result = turnResults.summaryOf(sessionId); const detail = result && summaryText(result) ? `${pending.detail}：${summaryText(result)}` : pending.detail; /* T-104: the app words `result` itself; push channels get the Chinese summary */ void pushNotification(sessionId, pending.kind, pending.detail, { result }).catch((err) => {
 					ctx.logger.warn(`mobile-remote: pushNotification 失败（${sessionId}）：${err?.message ?? err}`);
 				});
-				void pushSend(pending.kind, sessionId, notifyTitle(sessionId, session), pending.detail).catch((err) => {
+				void pushSend(pending.kind, sessionId, notifyTitle(sessionId, session), detail).catch((err) => {
 					// review：浮动 promise 兜底——失败只记日志，不冒泡
 					ctx.logger.warn(`mobile-remote: pushSend 失败（${sessionId}）：${err?.message ?? err}`);
 				});
@@ -1536,22 +1544,8 @@ export function apply(ctx, configInput) {
 		}
 	};
 
-	/** 本机非 internal IPv4（含 Tailscale 100.x 段）。
-	 *  过滤虚拟网卡：VMware/VMnet、Hyper-V vEthernet、代理虚拟网（198.18.0.0/15，Clash TUN 等），
-	 *  以及链路本地地址（169.254.0.0/16，未登录的 Tailscale/断网网卡会产生，手机不可达），
-	 *  避免把不可达地址（如 198.18.0.1、169.254.x.x）当成首选扫码地址。 */
-	const ipv4Addresses = () =>
-		Object.entries(networkInterfaces())
-			.flatMap(([name, addrs]) => (addrs ?? []).map((iface) => ({ name, iface })))
-			.filter(({ name, iface }) => {
-				if (iface.family !== "IPv4" || iface.internal) return false;
-				if (/vmnet|vethernet|virtualbox|vmware/i.test(name)) return false;
-				const octets = iface.address.split(".").map(Number);
-				if (octets.length === 4 && octets[0] === 198 && (octets[1] === 18 || octets[1] === 19)) return false;
-				if (octets.length === 4 && octets[0] === 169 && octets[1] === 254) return false;
-				return true;
-			})
-			.map(({ iface }) => iface.address);
+	/** 报给手机的地址（含 Tailscale 100.x 段；虚拟机与容器网卡不报，见 ./net-interfaces.js）。 */
+	const ipv4Addresses = () => advertisedIpv4(networkInterfaces());
 	/** 地址排序（二维码首选/自动收集顺序）见 `orderQrAddresses`（issue #49）：
 	 *  默认局域网私有地址优先；只有当机器上没有任何局域网私有地址时，才把
 	 *  Tailscale CGNAT 提到最前，避免二维码首选到不可达地址。 */
@@ -1579,7 +1573,7 @@ export function apply(ctx, configInput) {
 		if (!values || now - trustedHostsCache.at >= 5_000) {
 			values = [
 				"127.0.0.1", "localhost", "::1",
-				...ipv4Addresses(),
+				...localIpv4(networkInterfaces()),
 				// v2.7.2 review：配置统一小写，避免大小写失配
 				...config.trustedHosts.map((h) => String(h).toLowerCase()),
 			];
@@ -1594,20 +1588,11 @@ export function apply(ctx, configInput) {
 		const b = createHash("sha256").update(config.authToken).digest();
 		return timingSafeEqual(a, b);
 	};
-	const cookieToken = (req) => {
-		const header = req.headers.cookie ?? "";
-		for (const part of header.split(";")) {
-			const eq = part.indexOf("=");
-			if (eq === -1) continue;
-			if (part.slice(0, eq).trim() === config.cookieName) return part.slice(eq + 1).trim();
-		}
-		return undefined;
-	};
+	// Audit 2026-12-02: the `dsh_mobile_token` cookie is no longer a credential (nothing in the plugin, app or site set it).
 	const authorized = (req) => {
 		if (!authEnabled) return true;
 		if (relayPeerOf(req) !== null) return true; // 经中继的设备已在 Noise 握手里认证
-		if (tokenMatches(req.headers["x-mobile-token"])) return true;
-		return tokenMatches(cookieToken(req));
+		return tokenMatches(req.headers["x-mobile-token"]);
 	};
 	/** Host 头 → 主机名（IPv6 字面量去括号、去端口），Host 校验与跨站校验共用。 */
 	const hostnameOf = (hostHeader) => {
@@ -1658,12 +1643,6 @@ export function apply(ctx, configInput) {
 	const error = sendError;
 	// v2.7.2 review(M7)：请求体解析失败统一处理——超限透传 413，其余 400
 	const bodyError = (err, res) => error(res, err?.status === 413 ? 413 : 400, err?.status === 413 ? "payload-too-large" : "bad-request");
-	/** Replace a file's content through an already-checked descriptor (T-62 fix). */
-	const writeFdFully = (fd, buf) => {
-		ftruncateSync(fd, 0);
-		let offset = 0;
-		while (offset < buf.length) offset += writeSync(fd, buf, offset, buf.length - offset, offset);
-	};
 	/** T-62: a file route asked for the DSH home (keys, token, relay key, memory). */
 	const protectedPathError = (res) =>
 		error(res, 403, "path-protected", "这里存放 DSH 与插件的密钥和数据，不能从手机访问 / this folder holds DSH's and the plugin's keys and data; it cannot be opened from the phone");
@@ -1713,8 +1692,10 @@ export function apply(ctx, configInput) {
 			}
 		}
 	};
-	const phonePush = createPhonePush({ dir: STATE_DIR, endpoint: workerEndpoint(config), pcName: () => config.relay?.name || hostname(), reply: () => { try { return replyTarget(relay); } catch { return null; } }, logger: ctx.logger }); /* T-42, T-35 */ const phoneActions = createPhoneActions({ ctx, broadcast, phoneConnected: () => connections.size > 0, pcName: config.relay?.name, canPush: () => phonePush.active && !appInForeground(), onRequest: (f) => void phonePush.notify({ kind: "phone-action", ...phoneActionText(f), sid: f.sessionId, ask: { type: "phone-action", id: f.id } }).catch(() => 0) }); const liveActivity = attachLiveActivity({ ctx, config, agentSessionId: (a) => agentSessionId(a), sessionTitleOf: (s) => sessionTitleOf(s), pending: () => [...pendingApprovals.values(), ...pendingQuestions.values()] }); // T-36
-	const toolbox = createToolbox({ ctx, broadcast, pcName: config.relay?.name }); // T-52: tools from this PC to the phone's Toolbox tab
+	const plainLan = createPlainLanPolicy({ mode: config.lanBridge?.plainToken, dir: STATE_DIR, tokenGenerated: tokenInfo.generated === true, relayPaired: () => relay?.devices?.list?.().length ?? 0, log: (m) => ctx.logger.warn?.(`mobile-remote: ${m}`) }); // audit 2026-12-02: the plaintext LAN token
+	const wristSeen = createWristSeen(); /* T-107 review: wrist reply ids seen by /api/send or the relay answer */ const phonePush = createPhonePush({ dir: STATE_DIR, endpoint: workerEndpoint(config), pcName: () => config.relay?.name || hostname(), reply: () => { try { return replyTarget(relay); } catch { return null; } }, deviceOf: relayPeerOf, logger: ctx.logger }); /* T-42, T-35 */ const phoneActions = createPhoneActions({ ctx, broadcast, phoneConnected: () => connections.size > 0, pcName: config.relay?.name, canPush: () => phonePush.active && !appInForeground(), onRequest: (f) => void phonePush.notify({ kind: "phone-action", ...phoneActionText(f), sid: f.sessionId, ask: { type: "phone-action", id: f.id } }).catch(() => 0) }); const liveActivity = attachLiveActivity({ ctx, config, agentSessionId: (a) => agentSessionId(a), sessionTitleOf: (s) => sessionTitleOf(s), pending: () => [...pendingApprovals.values(), ...pendingQuestions.values()], deviceOf: relayPeerOf }); // T-36
+	const toolbox = createToolbox({ ctx, broadcast, pcName: config.relay?.name }); const screenControl = createScreenControl({ ctx, pcName: config.relay?.name, deviceKind: (req) => { const id = relayPeerOf(req); return id === null ? "phone" : (relay?.devices?.kindOf?.(id) ?? "nobody"); } }); /* audit F6: paired phones only */ const optionalFeatures = () => [...phoneActions.features(), ...screenControl.features(), ...(agentHub.discussionEnabled ? ["roundtable"] : [])]; const turnResults = createTurnTracker({ broadcast: (frame) => { if (!agentHub.broadcastTurnResult?.(frame)) broadcast(frame); }, enabled: () => config.turnResult?.enabled !== false, active: () => connections.size > 0 || phonePush.active, workspaces: () => { try { return (ctx.get("workspaceRegistry")?.list?.() ?? []).map((w) => w?.path); } catch { return []; } }, logger: ctx.logger }); const onTurnEvent = dshEventAdapter(turnResults, { blocksToText }); if (config.turnResult?.enabled !== false) { const off = registerFeature("turn-result"); ctx.effect(() => off); } // T-52: tools from this PC to the phone's Toolbox tab; T-99: screen control, only for a phone that announced `x-dsh-screen-control` (the site APK); T-104: the result card
+	const agentHub = createAgentHub({ ctx, config, readJson, error, connections, relayPeerOf, relay: () => relay, dshDefaults: async () => (await apiRpc("session.models", {}))?.default, turnResults, onAsk: (a) => notifyAskDeferred(a.sessionId, a.isPending, () => a.kind === "approval" ? notifyNeedsAnswer(a.sessionId, `审批请求：${typeof a.toolName === "string" && a.toolName ? a.toolName : "工具"} 需要授权`, { type: "approval", id: a.id }, a.title || a.agent) : notifyNeedsAnswer(a.sessionId, "agent 正在等待你的回答", undefined, a.title || a.agent)) }); ctx.effect(() => () => agentHub.dispose()); hubForKeepAwake = agentHub; // R5: off unless agentHub.enabled
 	// ── v2.7 任务（jobs）视图：与 PC 端 GUI 同源（apiproxy 模式）──
 	// 内核任务注册表（ctx.jobs）按会话（agent）隔离；任务视图随 session/jobs 帧下发。
 	const jobViews = (list) =>
@@ -1843,7 +1824,7 @@ export function apply(ctx, configInput) {
 		}
 		// review：先挂清理监听再写头/回放——握手瞬间客户端断开时不会留下滞留连接
 		//（此前 close/error 监听在写完后才挂,握手即断的死连接靠 25s 心跳兜底）
-		res.dshVia = via; phoneActions.attach(res, req); toolbox.attach(res, req); // T-41, T-52: a phone that announced `x-dsh-phone-actions` makes the phone tools available
+		res.dshVia = via; phoneActions.attach(res, req); toolbox.attach(res, req); screenControl.attach(res, req); // T-41, T-52: a phone that announced `x-dsh-phone-actions` makes the phone tools available
 		res.on("close", () => connections.delete(res));
 		// 半开连接：客户端进程被杀/断网后 close 可能迟迟不来，error 事件立即清理僵尸
 		res.on("error", () => connections.delete(res));
@@ -1853,7 +1834,7 @@ export function apply(ctx, configInput) {
 			"connection": "keep-alive",
 		});
 		res.write(": connected\n\n");
-		res.write(`data: ${JSON.stringify({ type: "hello", serverTime: Date.now(), ...protocolInfo(phoneActions.features()), capabilities: { eventTimeline: EVENT_TIMELINE_CAPABILITIES, turnOutline: turnOutlineCapabilityOf(ctx), fileRange: FILE_RANGE_CAPABILITIES, hold: { version: 1, onlineMs: Math.max(0, Number(config.pendingTimeoutMs ?? 120_000) || 0), offlineMs: Math.max(0, Number(config.offlineHoldMs ?? 300_000) || 0) } } })}\n\n`);
+		res.write(`data: ${JSON.stringify({ type: "hello", serverTime: Date.now(), ...protocolInfo(optionalFeatures()), capabilities: { eventTimeline: EVENT_TIMELINE_CAPABILITIES, turnOutline: turnOutlineCapabilityOf(ctx), fileRange: FILE_RANGE_CAPABILITIES, hold: { version: 1, onlineMs: Math.max(0, Number(config.pendingTimeoutMs ?? 120_000) || 0), offlineMs: Math.max(0, Number(config.offlineHoldMs ?? 300_000) || 0) } } })}\n\n`);
 		connections.add(res);
 		// 补发断线期间挂起的问询/审批（与 PC 端 GUI 连接时的 pending 回放一致；超 TTL 的僵尸帧先清掉）
 		for (const [key, f] of pendingFrames) {
@@ -1864,7 +1845,7 @@ export function apply(ctx, configInput) {
 			res.write(`data: ${JSON.stringify({ type: "mobile/frame", frame: f })}\n\n`);
 		}
 		// v2.7：连接回放各会话任务视图（与 PC 端 GUI 同源）
-		for (const f of [...sessionJobsFrames(), ...phoneActions.pendingFrames()]) { // T-35: a request the lock screen's Allow opened the app for
+		for (const f of [...sessionJobsFrames(), ...phoneActions.pendingFrames(), ...agentHub.pendingFrames(req), ...turnResults.frames((frame) => agentHub.mayReplayTurnResult?.(req, frame) ?? true)]) { // T-35: a request the lock screen's Allow opened the app for
 			res.write(`data: ${JSON.stringify(f)}\n\n`);
 		}
 	};
@@ -1892,7 +1873,7 @@ export function apply(ctx, configInput) {
 		// 工具活动、生命周期、协议元数据、系统注入都不算。这是会话列表的新排序依据。
 		if (isVisibleConversationMessage(event)) touchMessageTime(session.id, event.time);
 		// 长期记忆写入（T7 + T-50）：lib/memory/turn-hook.js decides at turn/end what to keep.
-		memoryTurns.onEvent(session, event);
+		memoryTurns.onEvent(session, event); onTurnEvent(session, event); // T-104 result card
 		// T-15/T-32: a message the user typed in any client is activity (break reminder, proactive
 		// gates, silence decay); injected messages and subagent sessions are not (isUserActivityEvent).
 		if (isUserActivityEvent(session, event)) noteUserActivity({ typed: true });
@@ -1908,7 +1889,7 @@ export function apply(ctx, configInput) {
 		//   真·子代理会话（header.origin === "subagent"，DSH 0.1.1-rc.2 内核标记）是父任务的
 		//   一部分，一律不通知完成/失败；**fork 出的独立会话（仅 parentSession、无 origin）
 		//   是用户自己的平行对话，照常通知**（v3.0.0 修正：此前按 parentSession 判定把 fork 也抑制了）
-		if (event.type === "turn/end") {
+		liveActivity.sessionEvent(session, event); if (event.type === "turn/end") { // T-36: the activity ends with this turn's result
 			const reason = event.data?.reason;
 			const kind = reason?.kind;
 			const turn = event.data?.turn;
@@ -1963,7 +1944,7 @@ export function apply(ctx, configInput) {
 		// 恢复运行 = 宽限判定作废（防御：正常情况下 turn/start 已处理）
 		if (payload.status === "running" && sessionId) cancelDone(sessionId);
 		// v3.0.0（方案 A）：agent 真正空闲（整个任务/目标结束）→ 释放持存的排队消息
-		if (payload.status === "idle" && sessionId) releaseHeld(sessionId); liveActivity.refresh(); // T-36
+		if (payload.status === "idle" && sessionId) releaseHeld(sessionId); liveActivity.refresh(); keepAwake.update(); // T-36, T-106
 	};
 
 	// ── HTTP 处理器 ─────────────────────────────────────────────
@@ -2466,7 +2447,7 @@ export function apply(ctx, configInput) {
 	// T-53: the route groups of handleApi live in lib/routes/*.js. They read this plugin's state through
 	// these getters (late-bound: some of it is declared further down, and `let`s change at runtime).
 	const routeDeps = {
-		get DROP_RESPONSE_HOOK() { return DROP_RESPONSE_HOOK; },
+		get DROP_RESPONSE_HOOK() { return DROP_RESPONSE_HOOK; }, wristSeen, // T-107: one id set for live and relay wrist replies
 		get NOTIF_MAX() { return NOTIF_MAX; },
 		get RECEIPT_TTL() { return RECEIPT_TTL; },
 		get accountUsageCache() { return accountUsageCache; },
@@ -2482,6 +2463,7 @@ export function apply(ctx, configInput) {
 		get applyPermissionPreset() { return applyPermissionPreset; },
 		get approvalMode() { return approvalMode; },
 		get assistantPrefs() { return assistantPrefs; },
+		get personaCards() { return personaCards; },
 		get authEnabled() { return authEnabled; },
 		get balanceCache() { return balanceCache; },
 		set balanceCache(v) { balanceCache = v; },
@@ -2523,6 +2505,7 @@ export function apply(ctx, configInput) {
 		get heldQueue() { return heldQueue; },
 		get ipv4Addresses() { return ipv4Addresses; },
 		get jobViews() { return jobViews; },
+		get keepAwake() { return keepAwake; },
 		get lanBridgeListening() { return lanBridgeListening; },
 		set lanBridgeListening(v) { lanBridgeListening = v; },
 		get lanEnabled() { return lanEnabled; },
@@ -2547,9 +2530,9 @@ export function apply(ctx, configInput) {
 		get pendingQuestions() { return pendingQuestions; },
 		get persistHeld() { return persistHeld; },
 		get persistReceipts() { return persistReceipts; },
-		get phoneActions() { return phoneActions; }, get liveActivity() { return liveActivity; }, get phonePush() { return phonePush; },
+		get phoneActions() { return phoneActions; }, get screenControl() { return screenControl; }, get optionalFeatures() { return optionalFeatures; }, get liveActivity() { return liveActivity; }, get phonePush() { return phonePush; },
 		get pluginVersion() { return pluginVersion; },
-		get toolbox() { return toolbox; },
+		get toolbox() { return toolbox; }, get agentHub() { return agentHub; },
 		get presenceState() { return presenceState; },
 		set presenceState(v) { presenceState = v; },
 		get privateFirst() { return privateFirst; },
@@ -2565,11 +2548,14 @@ export function apply(ctx, configInput) {
 		get quietHoursConfigProblem() { return quietHoursConfigProblem; },
 		get readIds() { return readIds; },
 		get readJson() { return readJson; },
+    get uploads() { return uploads; },
 		get readSessionConfig() { return readSessionConfig; },
 		get receiptKeyOf() { return receiptKeyOf; },
 		get relay() { return relay; },
 		set relay(v) { relay = v; },
 		get relayPeerOf() { return relayPeerOf; },
+		get isComputerDevice() { return isComputerDevice; },
+		get answerWristQuestion() { return answerWristQuestion; },
 		get remainingTitleBudgetMs() { return remainingTitleBudgetMs; },
 		get removeCredential() { return removeCredential; },
 		get resolveSessionTitles() { return resolveSessionTitles; },
@@ -2588,7 +2574,6 @@ export function apply(ctx, configInput) {
 		get touchActivity() { return touchActivity; },
 		get turnOutlineQueue() { return turnOutlineQueue; },
 		get unarchiveCore() { return unarchiveCore; },
-		get writeFdFully() { return writeFdFully; },
 	};
 
 	const handleApi = async (req, res, url, rest) => {
@@ -2598,7 +2583,7 @@ export function apply(ctx, configInput) {
 		}
 		const method = req.method;
 		// 只给电脑桌面 GUI 的端点（qr-config、relay 管理）：豁免口令（桌面没有口令），改由 localDesktopGate 把关。
-		const desktopOnlyRest = rest === "/qr-config" || rest.startsWith("/relay/"); // keep in step with isDesktopOnlyApiPath
+		const desktopOnlyRest = rest === "/qr-config" || rest === "/agent-hub/setting" || rest.startsWith("/relay/"); // keep in step with isDesktopOnlyApiPath
 		if (desktopOnlyRest && rest !== "/qr-config" && method !== "GET" && method !== "HEAD" && crossSiteBlocked(req)) {
 			error(res, 403, "cross-site-blocked", "跨站请求被拒绝：请从 App 或桌面端发起");
 			return;
@@ -2631,6 +2616,10 @@ export function apply(ctx, configInput) {
 					return;
 				}
 				rateReset(ip);
+				if (relayPeerOf(req) === null && !isLoopback(ip)) { // the token in clear from another device (lib/lan-plaintext.js)
+					if (plainLan.check(rest, { encrypted: lanNoiseUrls().length > 0 })) return error(res, 403, "lan-encrypted-required", PLAIN_REFUSED_DETAIL);
+					plainLan.noteAccepted();
+				}
 			} else {
 				// T-03 (E6): auth is off only when the server is loopback-only (effectiveAuthSetting),
 				// so anything that is not plainly this computer means that assumption broke: another
@@ -2649,6 +2638,7 @@ export function apply(ctx, configInput) {
 			// reconnect); /presence decides for itself (see there).
 			if ((method !== "GET" && method !== "HEAD") && rest !== "/presence" && rest !== "/assistant") noteUserActivity();
 		}
+		if (isComputerDevice(req) && !computerMayAsk(method, rest, url)) return error(res, 403, "device-not-allowed", "only a paired phone may do this");
 		if (await runRouteGroups(ROUTE_GROUPS, routeDeps, req, res, url, rest, method)) return;
 
 		error(res, 404, "not-found");
@@ -2792,6 +2782,7 @@ export function apply(ctx, configInput) {
 	 * 问询条目结算。`{ reject: true }` 走拒绝路径：远端条目把 reason 发成
 	 * `$events/result` 的 `{ kind: "rejected", error }`，本地接管条目直接 reject 瀑布 promise。
 	 */
+	const answerWristQuestion = (sessionId, text) => answerOnlyQuestion(pendingQuestions, finishQuestion, sessionId, text); // T-107
 	const finishQuestion = (entry, value, { reject = false } = {}) => {
 		if (!pendingQuestions.has(entry.phoneId)) return false;
 		pendingQuestions.delete(entry.phoneId);
@@ -3227,7 +3218,7 @@ export function apply(ctx, configInput) {
 		try {
 			const dir = join(mobileRemoteStateDir(), "relay");
 			const identity = loadOrCreateIdentity(dir, { log: (m) => ctx.logger.warn?.(`mobile-remote: ${m}`) });
-			const devices = new DeviceStore({ dir });
+			const devices = new DeviceStore({ dir, log: (m) => ctx.logger.warn?.(`mobile-remote: ${m}`) });
 			const connector = new RelayConnector({
 				identity,
 				devices,
@@ -3244,11 +3235,11 @@ export function apply(ctx, configInput) {
 				WebSocketImpl: testHook("relayWebSocketImpl"), // 仅测试注入；生产不设，用全局 WebSocket（Node ≥ 22）
 				timing: testHook("relayTiming"), // 仅测试注入（缩短超时）；生产不设
 				log: (m) => ctx.logger.warn?.(`mobile-remote: ${m}`),
-			}); testHook("relayOnSignal")?.(connector); const p2p = config.p2p?.enabled ? new P2pHost({ connector, stun: config.p2p.stun, importer: testHook("p2pImporter"), log: (m) => ctx.logger.warn?.(`mobile-remote: ${m}`) }) : null; // P2P signalling (T-26) + data channel (T-43, off by default); tests get the connector here
+			}); testHook("relayOnSignal")?.(connector); const p2p = config.p2p?.enabled ? new P2pHost({ connector, stun: config.p2p.stun, importer: testHook("p2pImporter"), ...(testHook("p2pTurnHosts") ? { turnHosts: testHook("p2pTurnHosts") } : {}), log: (m) => ctx.logger.warn?.(`mobile-remote: ${m}`) }) : null; // P2P signalling (T-26) + data channel (T-43, off by default); tests get the connector here
 			const demand = relayRemote
 				? createRelayDemand({ connector, devices, log: (m) => ctx.logger.warn?.(`mobile-remote: ${m}`) })
 				: { active: false, start() { return false; }, stop() {}, sync() { return false; }, dispose() {} };
-			relay = { identity, devices, connector, demand, p2p, remote: relayRemote, urls: relayRemote ? relayUrls : [], name: config.relay?.name || hostname() }; attachPushAnswers({ connector, phonePush, room: () => identity.roomId, approve: (id, outcome) => { const e = pendingApprovals.get(id); if (e) finishApproval(e, outcome); return Boolean(e); }, cancelPhoneAction: (id) => phoneActions.cancelFromPush(id), logger: ctx.logger }); // T-35
+			relay = { identity, devices, connector, demand, offlineWatch: createOfflineWatch({ connector, devices, demand, phonePush, log: (m) => ctx.logger.warn?.(`mobile-remote: ${m}`) }), p2p, remote: relayRemote, urls: relayRemote ? relayUrls : [], name: config.relay?.name || hostname() }; attachPushAnswers({ connector, phonePush, room: () => relay?.identity.roomId, /* revoke swaps relay.identity (new room): audit 2026-12-02 */ approve: (id, outcome) => { const e = pendingApprovals.get(id); if (e) finishApproval(e, outcome); return Boolean(e) || agentHub.answerFromPush?.(id, outcome) === true; }, cancelPhoneAction: (id) => phoneActions.cancelFromPush(id), sendMessage: createWristSender({ ctx, resumeDormantAgent, heldQueue, heldOf, persistHeld, broadcastQueue, notify: (n) => phonePush.notify(n), seen: wristSeen, answer: answerWristQuestion, hub: () => agentHub }), logger: ctx.logger }); // T-35, T-107
 		} catch (err) {
 			ctx.logger.warn?.(`mobile-remote: 中继初始化失败，已关闭：${err?.message ?? err}`);
 		}
@@ -3281,10 +3272,10 @@ export function apply(ctx, configInput) {
 		room.start();
 	};
 	ctx.effect(() => {
-		relay?.demand.start(); relay?.p2p?.start(); // 有已配对的手机才会真的去连；否则保持待命
+		relay?.demand.start(); relay?.offlineWatch.start(); relay?.p2p?.start(); // 有已配对的手机才会真的去连；否则保持待命
 		if (relay) for (const retired of loadRetiredIdentities(join(mobileRemoteStateDir(), "relay"))) openRetiredRoom(retired);
 		return () => {
-			relay?.demand.stop(); relay?.p2p?.stop();
+			relay?.demand.stop(); relay?.offlineWatch.stop(); relay?.p2p?.stop();
 			for (const close of [...retiredRooms]) close();
 		};
 	});
@@ -3398,7 +3389,7 @@ export function apply(ctx, configInput) {
 						// 上游只在"连接来自回环 + nonce 匹配"时采信，用于把登录限流记到真正的来源头上。
 						delete upstreamHeaders[CLIENT_IP_HEADER];
 						delete upstreamHeaders[RELAY_PEER_HEADER];
-						upstreamHeaders[CLIENT_IP_HEADER] = `${bridgeIpToken}|${String(req.socket?.remoteAddress ?? "")}`;
+						upstreamHeaders[CLIENT_IP_HEADER] = `${bridgeIpToken}|${String(testHook("lanBridgePeer") ?? req.socket?.remoteAddress ?? "")}`; // the hook: tests play a phone on the LAN
 						// v3.1.2(DSH Desktop 2.0.5+ / harness 0.1.2-rc.1)：桌面版 WebServer 给每个路由包了
 						// desktop-browser-access 门禁——默认只放行带 x-dsh-desktop-renderer 能力头的
 						// Electron 渲染器请求，手机（经 LAN 桥）与普通 HTTP 客户端一律 403 forbidden
@@ -3579,7 +3570,7 @@ export function apply(ctx, configInput) {
 			}),
 		] : [];
 		const unsubscribeSession = ctx.on("session/event", onSessionEvent);
-		const unsubscribeStatus = ctx.on("agent/status", onAgentStatus); phoneActions.register(); toolbox.register(); // T-41, T-52: after the session/event handler above (it must stay the first listener)
+		const unsubscribeStatus = ctx.on("agent/status", onAgentStatus); phoneActions.register(); toolbox.register(); screenControl.register(); // T-41, T-52, T-99: after the session/event handler above (it must stay the first listener)
 		// v2.7.2 review(M3/M4)：会话销毁 → 清理该会话全部跟踪状态（通知判定/活跃度/上下文/挂起帧）
 		const unsubscribeDisposed = ctx.on("agent/disposed", ({ agent }) => {
 			const sid = agentSessionId(agent);
@@ -3740,7 +3731,7 @@ export function apply(ctx, configInput) {
 			} catch {
 				// 从未启动过，忽略
 			}
-			breakReminder.stop();
+			breakReminder.stop(); keepAwake.stop();
 			// 记忆库：关闭 SQLite 句柄（WAL 才会有机会 checkpoint 回主库）。
 			try {
 				memoryStore?.close();

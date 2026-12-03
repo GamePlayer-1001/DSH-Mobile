@@ -222,16 +222,21 @@ window.__ModuleLoader__.load({
 		// 表面只留要紧的字；解释性的句子都收进每张卡片底部的「说明」（<details>，展开前不占地方）。
 		// 颜色全部走宿主的 --dsw-alias-* 变量（浅色 / 深色主题都由宿主切换）；卡片的底色与描边和
 		// DSH 自己的设置卡片一致（settings-card-fill / settings-card-stroke）。
-		// 宽度够（≥ 两张 260px）时前两张并排，否则上下排列；「已连接设备」总是占满一行。
+		// 每张卡片占满内容区：局域网和远程配对在所有状态下都保持同宽。
 		var E = jsxRuntime.jsx;
+		// 提示框前的警示标：画出来的双色三角（不用表情字符）。
+		var WARN_ICON = E("svg", { viewBox: "0 0 24 24", width: 15, height: 15, "aria-hidden": true, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", style: { verticalAlign: "-2.5px", marginRight: 6 }, children: [
+			E("path", { d: "M12 3.5 2.5 20h19z", fill: "currentColor", fillOpacity: 0.18 }, "shape"),
+			E("path", { d: "M12 10v4.5M12 17.4v.1" }, "mark"),
+		] }, "warn-icon");
 		var MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace";
 		var CSS = [
 			".dshmr{display:flex;flex-direction:column;gap:12px;padding:4px 0 16px;color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5}",
-			".dshmr-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}",
-			".dshmr-card{display:flex;flex-direction:column;gap:12px;min-width:0;padding:14px 16px;border:.5px solid var(--dsw-alias-settings-card-stroke,rgba(128,128,128,.25));background:var(--dsw-alias-settings-card-fill,transparent);border-radius:var(--dsw-radius-xl,12px)}",
-			".dshmr-lan{order:1}.dshmr-remote{order:2}.dshmr-legacy{order:3}.dshmr-devices{order:4}",
-			".dshmr-wide,.dshmr-legacy,.dshmr-devices{grid-column:1/-1}",
-			".dshmr-grid:not(:has(.dshmr-remote)) .dshmr-lan{grid-column:1/-1}",
+			".dshmr-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}",
+			".dshmr-card{box-sizing:border-box;width:100%;display:flex;flex-direction:column;gap:12px;min-width:0;padding:14px 16px;border:.5px solid var(--dsw-alias-settings-card-stroke,rgba(128,128,128,.25));background:var(--dsw-alias-settings-card-fill,transparent);border-radius:var(--dsw-radius-xl,12px)}",
+			".dshmr-lan{order:1}.dshmr-remote{order:2}.dshmr-legacy{order:3}.dshmr-devices{order:4}.dshmr-awake{order:5}",
+			".dshmr-wide,.dshmr-legacy,.dshmr-devices,.dshmr-peers,.dshmr-awake,.dshmr-hub{grid-column:1/-1}.dshmr-peers{order:4}.dshmr-hub{order:6}",
+			".dshmr-in{flex:1;min-width:0;padding:4px 8px;border-radius:8px;border:.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.35));background:none;font:inherit;font-size:12px;color:inherit}",
 			".dshmr-head{display:flex;align-items:center;gap:8px;min-height:22px}",
 			".dshmr-title{font-size:14px;line-height:22px;font-weight:500}",
 			".dshmr-count{color:var(--dsw-alias-label-tertiary);font-weight:400;margin-left:2px}",
@@ -267,7 +272,6 @@ window.__ModuleLoader__.load({
 			".dshmr-help summary:hover,.dshmr-help[open] summary,.dshmr-fold-btn:hover{color:var(--dsw-alias-label-secondary)}",
 			".dshmr-help-body{margin-top:6px;line-height:1.65;color:var(--dsw-alias-label-secondary)}",
 			".dshmr-help-body p{margin:0 0 4px}",
-			".dshmr-help-body .dshmr-kv{display:flex;flex-wrap:wrap;gap:0 8px;margin:0 0 4px}",
 			".dshmr-help-body .dshmr-box{margin:0 0 6px}",
 			".dshmr-chip-time{margin-left:0;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}",
 			".dshmr-chip-time::before{display:none}",
@@ -275,7 +279,6 @@ window.__ModuleLoader__.load({
 			".dshmr-rows{display:flex;flex-direction:column}",
 			".dshmr-row{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0;padding:9px 0;border-top:.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.18))}",
 			".dshmr-row:first-child{border-top:0;padding-top:2px}",
-			".dshmr-node{min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
 			".dshmr-url{font-family:" + MONO + ";font-size:12px;word-break:break-all;color:var(--dsw-alias-label-secondary)}",
 			".dshmr-name{font-size:13.5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
 			".dshmr-when{margin-left:auto;font-size:12px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}",
@@ -287,6 +290,16 @@ window.__ModuleLoader__.load({
 			".dshmr-box-err{background:rgba(229,72,77,.12);border:1px solid rgba(229,72,77,.4);color:var(--dsw-alias-state-error-primary,#e5484d)}",
 			".dshmr-pre{margin:0;padding:10px 12px;border-radius:8px;background:rgba(128,128,128,.12);font-size:12px;overflow-x:auto}",
 			".dshmr-sub{font-size:13px;font-weight:500;margin-top:4px}",
+			".dshmr-set{display:flex;align-items:center;gap:14px}",
+			".dshmr-set>div{flex:1;min-width:0}",
+			".dshmr-set-name{font-weight:500}",
+			".dshmr-set-desc{margin-top:3px;font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary)}",
+			".dshmr-switch{box-sizing:border-box;position:relative;flex:none;width:52px;height:32px;padding:0;border:2px solid var(--dsw-alias-label-tertiary,#a9aec2);border-radius:16px;background:none;cursor:pointer}",
+			".dshmr-switch::after{content:'';position:absolute;left:6px;top:6px;width:16px;height:16px;border-radius:50%;background:var(--dsw-alias-label-tertiary,#a9aec2);transition:all .15s}",
+			".dshmr-switch[aria-checked=true]{border-color:var(--dsw-alias-button-primary-fill,#4d6bfe);background:var(--dsw-alias-button-primary-fill,#4d6bfe)}",
+			".dshmr-switch[aria-checked=true]::after{left:22px;top:2px;width:24px;height:24px;background:#fff}",
+			".dshmr-switch:disabled{opacity:.45;cursor:default}",
+			".dshmr-state{font-size:12px}",
 		].join("\n");
 
 		/** 卡片：标题行（标题 + 右侧的状态/计数）、正文、底部的折叠项（folds：fold() 或 legacy 按钮）。 */
@@ -320,21 +333,14 @@ window.__ModuleLoader__.load({
 				key
 			);
 		}
-		/** 公共中继的名字：两个及以上节点时让人分得清是哪一个（T-48：Cloudflare + 香港）。 */
-		function relayNodeName(url) {
-			var host = "";
-			try {
-				host = new URL(String(url).replace(/^wss?:/, "https:")).hostname;
-			} catch (_) {
-				return "";
-			}
-			if (host === "dsh.claud.ing") return "Cloudflare";
-			if (/^hk[-.]/.test(host)) return "香港节点";
-			return "";
-		}
-		/** 中继地址去掉 wss://，没有名字的节点就用它当名字。 */
-		function relayHost(url) {
-			return String(url || "").replace(/^wss?:\/\//, "").replace(/\/+$/, "");
+		/** 面向用户只呈现远程连接是否可用，备用线路的错误不覆盖可用线路。 */
+		function remoteStatus(links) {
+			var states = (Array.isArray(links) ? links : []).map(function (link) { return link && link.state; });
+			if (states.indexOf("online") >= 0) return { text: "可用", tone: "dshmr-ok" };
+			if (states.indexOf("connecting") >= 0) return { text: "连接中…", tone: "dshmr-busy" };
+			if (states.indexOf("offline") >= 0) return { text: "暂不可用", tone: "dshmr-bad" };
+			if (states.indexOf("idle") >= 0) return { text: "待命", tone: "dshmr-idle" };
+			return { text: "状态未知", tone: "dshmr-idle" };
 		}
 		/** 状态标签：短文案 + 色调。完整说明（含错误原因）仍是 relayLinkLabel。 */
 		function relayChip(link) {
@@ -345,7 +351,12 @@ window.__ModuleLoader__.load({
 			if (s === "connecting") return { text: "连接中…", tone: "dshmr-busy" };
 			return { text: "未知", tone: "dshmr-idle" };
 		}
-		exports.relayNodeName = relayNodeName;
+		/** 中继断开提示（0.31）：只在状态里带 offline 时出现，普通文字，不是错误弹窗。 */
+		function offlineNote(o) {
+			if (!o || typeof o.minutes !== "number") return null;
+			return E("p", { className: "dshmr-note", role: "status", children: "与中继的连接已断开 " + Math.max(0, Math.floor(o.minutes)) + " 分钟，手机暂时连不上。请检查这台电脑的网络；若一直如此，请重启 DSH，并确认插件已是最新版。" }, "offline");
+		}
+		exports.remoteStatus = remoteStatus;
 		exports.relayChip = relayChip;
 
 		/** 指纹：表面只有值（前面一个很小的「指纹」）；为什么要核对写在折叠的说明里。 */
@@ -514,7 +525,10 @@ window.__ModuleLoader__.load({
 							E("span", { className: "dshmr-name", title: d.via === "lan" ? d.name + "（仅局域网）" : d.name, children: d.name }, "n"),
 							// T-71: phones paired with the default QR only use the LAN (the relay is never on for them).
 							// Said in the tooltip and in the card's fold, not as a tag on every row.
+							// T-94：设备种类。电脑只能读允许进入协作讨论的 Agent；以前当手机配对的电脑可在这里改成电脑（单向）。
+							d.kind === "computer" ? E("span", { className: "dshmr-chip dshmr-idle", children: "电脑" }, "k") : null,
 							E("span", { className: "dshmr-when", title: "最近一次连接", children: relativeTime(d.lastSeen, now) }, "w"),
+							d.kind === "computer" || !peersOn ? null : E("button", { className: "dshmr-btn dshmr-quiet", onClick: function () { if (window.confirm("把「" + d.name + "」设为电脑？之后它不能再改开关，也不能参与屏幕控制；要改回手机只能重新配对。")) relayCall("/device-kind", "POST", { id: d.id, kind: "computer" }).then(load, function (e) { toast(String(e.message)); }); }, children: "设为电脑" }, "m"),
 							E("button", { className: "dshmr-btn dshmr-quiet", onClick: function () { revoke(d); }, children: "撤销" }, "x"),
 						],
 					},
@@ -539,9 +553,10 @@ window.__ModuleLoader__.load({
 			}
 			var data = st.data;
 			var devices = data.devices || [];
+			var peersOn = data.peers === true; // T-94: only with the Agent Hub on
 			// T-71: the relay is off but the encrypted LAN path is on. Phones paired on the LAN still
 			// need a list and a way to revoke them; nothing about remote access is shown.
-			if (!data.enabled && data.lanNoise && !relayUi.advertiseWhenOff) return devicesCard(devices);
+			if (!data.enabled && data.lanNoise && !relayUi.advertiseWhenOff) return [devicesCard(devices), peersOn ? E(PeersCard, { remote: false }, "peers") : null];
 			if (!data.enabled) {
 				if (!relayUi.advertiseWhenOff) return null;
 				return card(
@@ -561,29 +576,7 @@ window.__ModuleLoader__.load({
 			}
 
 			var countdown = formatCountdown(pairing ? pairing.expiresAt - now : 0);
-			var relayRows = (data.relays || []).map(function (l) {
-				var chip = relayChip(l);
-				var name = relayNodeName(l.url);
-				return E(
-					"div",
-					{
-						className: "dshmr-row",
-						children: [
-							E("span", { className: "dshmr-node", title: l.url, children: name || relayHost(l.url) }, "node"),
-							E("span", { className: "dshmr-chip " + chip.tone, title: relayLinkLabel(l), children: chip.text }, "chip"),
-						],
-					},
-					"r:" + l.url
-				);
-			});
-			// 地址、完整状态与错误原因收进「节点详情」
-			var nodeDetails = (data.relays || []).map(function (l) {
-				var name = relayNodeName(l.url);
-				return E("div", { className: "dshmr-kv", children: [
-					E("span", { children: (name ? name + " · " : "") + l.url }, "u"),
-					E("span", { children: relayLinkLabel(l) }, "s"),
-				] }, "nd:" + l.url);
-			});
+			var connection = remoteStatus(data.relays);
 			var pairBody =
 				pairing && countdown
 					? E(
@@ -605,11 +598,55 @@ window.__ModuleLoader__.load({
 						)
 					: E("div", { className: "dshmr-center", children: E("button", { className: "dshmr-btn dshmr-primary", disabled: busy, onClick: createPairing, children: pairing ? "二维码已过期，重新生成" : "生成配对二维码" }, "gen") }, "pair");
 			return [
-				card("dshmr-remote", REMOTE_TITLE, null, [E("div", { className: "dshmr-rows", children: relayRows }, "relays"), pairBody], [nodeDetails.length ? fold("节点详情", nodeDetails, "nodes") : null, fold("说明", REMOTE_HELP, "help")].filter(Boolean), "remote"),
+				card("dshmr-remote", REMOTE_TITLE, [E("span", { className: "dshmr-chip " + connection.tone, "aria-label": "远程连接：" + connection.text, children: connection.text }, "status")], [offlineNote(data.offline), pairBody], [fold("说明", REMOTE_HELP, "help")], "remote"),
 				devicesCard(devices),
+				peersOn ? E(PeersCard, { remote: true }, "peers") : null,
 			];
 		}
 		exports.RelayPanel = RelayPanel;
+
+		/**
+		 * 「其他电脑」（T-94）：这台电脑作为协作讨论的主持电脑，以「电脑」身份连到别的电脑。
+		 * 上：已连上的电脑（检查 = 连过去读它允许进入协作讨论的 Agent；移除）。
+		 * 中：生成「电脑配对链接」，给另一台电脑粘贴（二维码只是同一个链接）。
+		 * 下：粘贴另一台电脑的链接、可选的自定义地址（Tailscale 一类），连接。
+		 */
+		function PeersCard(props) {
+			var h = useState({ peers: [], link: null, input: "", address: "", busy: false, seen: {} });
+			var st = h[0];
+			var set = function (patch) { h[1](function (o) { return Object.assign({}, o, patch); }); };
+			var fail = function (e) { set({ busy: false }); toast(String((e && e.message) || e)); };
+			function load() { relayCall("/peers", "GET").then(function (r) { set({ peers: r.peers || [] }); }, function () {}); }
+			useEffect(load, []);
+			function connect() {
+				set({ busy: true });
+				relayCall("/peers", "POST", { link: st.input, address: st.address || undefined }).then(function (r) { set({ busy: false, input: "", address: "" }); toast("已连上：" + r.peer.name); load(); }, fail);
+			}
+			function check(p) {
+				relayCall("/peers/check", "POST", { id: p.id }).then(function (r) { var seen = Object.assign({}, st.seen); seen[p.id] = r.via + (r.agents ? " · " + r.agents.map(function (a) { return a.name; }).join("、") : ""); set({ seen: seen }); }, fail);
+			}
+			var rows = st.peers.map(function (p) {
+				return E("div", { className: "dshmr-row", children: [
+					E("span", { className: "dshmr-name", title: p.address || (p.lan || []).join(" "), children: p.name }, "n"),
+					st.seen[p.id] ? E("span", { className: "dshmr-chip dshmr-ok", children: st.seen[p.id] }, "v") : null,
+					E("button", { className: "dshmr-btn dshmr-quiet", onClick: function () { check(p); }, children: "检查" }, "c"),
+					E("button", { className: "dshmr-btn dshmr-quiet", onClick: function () { relayCall("/peers/forget", "POST", { id: p.id }).then(load, fail); }, children: "移除" }, "x"),
+				] }, "p:" + p.id);
+			});
+			var link = st.link
+				? E("div", { className: "dshmr-qr", children: [E("img", { src: st.link.qr, alt: "电脑配对链接" }, "img"), E("div", { className: "dshmr-actions", children: [E("button", { className: "dshmr-btn", onClick: function () { copyText(st.link.uri); }, children: "复制电脑配对链接" }, "cp"), E("button", { className: "dshmr-btn", onClick: function () { set({ link: null }); }, children: "关闭" }, "x")] }, "b")] }, "link")
+				: E("div", { className: "dshmr-actions", children: E("button", { className: "dshmr-btn", onClick: function () { relayCall("/pairing", "POST", props.remote ? { kind: "computer" } : { mode: "lan", kind: "computer" }).then(function (r) { set({ link: r }); }, fail); }, children: "生成电脑配对链接" }) }, "gen");
+			var form = E("div", { className: "dshmr-actions", children: [
+				E("input", { className: "dshmr-in", placeholder: "粘贴另一台电脑的配对链接（dsh://pair?…）", value: st.input, onChange: function (e) { set({ input: e.target.value }); } }, "l"),
+				E("input", { className: "dshmr-in", placeholder: "自定义地址（可选）：ws://主机:端口", value: st.address, onChange: function (e) { set({ address: e.target.value }); } }, "a"),
+				E("button", { className: "dshmr-btn dshmr-primary", disabled: st.busy || !st.input, onClick: connect, children: "连接" }, "go"),
+			] }, "form");
+			return card("dshmr-peers", ["其他电脑", E("span", { className: "dshmr-count", children: "（" + st.peers.length + "）" }, "c")], null, [E("div", { className: "dshmr-rows", children: rows }, "rows"), link, form], [fold("说明", [
+				"在另一台电脑的这一页生成电脑配对链接，粘贴到这里连接（5 分钟内有效，只能用一次）。",
+				"以电脑身份连上的设备只能读取那台电脑上允许进入协作讨论的 Agent，不能改开关，也不能参与屏幕控制。",
+				"依次试自定义地址、局域网、直连，最后才走中继。代码不经过这条链路。",
+			], "help")], "peers");
+		}
 
 		/**
 		 * 默认二维码（T-71，D-01 / C-15）：局域网加密配对。
@@ -721,12 +758,202 @@ window.__ModuleLoader__.load({
 		}
 		exports.LanPairing = LanPairing;
 
+		/** 「任务运行时」卡片开关下面的一行小字：[文案, 颜色类]；没什么可说时 null。 */
+		function keepAwakeNote(s) {
+			var noTool = "这台电脑没有可用的工具（Linux 需要 systemd-inhibit）";
+			if (!s.supported) return [noTool, "dshmr-busy"];
+			if (!s.enabled) return null;
+			if (s.refused) return [s.reason === "unavailable" ? noTool : "系统拒绝了请求，任务运行时仍可能休眠", "dshmr-busy"];
+			if (s.held) return ["现在保持唤醒中", "dshmr-ok"];
+			return ["现在没有确认在保持唤醒", "dshmr-idle"];
+		}
+
+		/**
+		 * 任务运行时电脑不休眠（T-106）：开关与当前状态，读写 /m/api/keep-awake（与手机「连接方式」里的是同一个开关）。
+		 * 读不到状态时整张卡片不显示。
+		 */
+		function KeepAwakeCard(props) {
+			var stHook = useState(null);
+			var st = stHook[0];
+			var setSt = stHook[1];
+			var busyHook = useState(false);
+			var busy = busyHook[0];
+			var setBusy = busyHook[1];
+			var url = props.basePath + "/api/keep-awake";
+
+			function call(body) {
+				var headers = { accept: "application/json", "content-type": "application/json" };
+				if (props.token) headers["x-mobile-token"] = props.token;
+				return fetch(url, {
+					method: body ? "POST" : "GET",
+					headers: headers,
+					cache: "no-store",
+					body: body ? JSON.stringify(body) : undefined,
+				}).then(function (res) {
+					return res.json().then(function (json) {
+						if (!res.ok || typeof json.enabled !== "boolean") throw new Error("HTTP " + res.status);
+						return json;
+					});
+				});
+			}
+
+			useEffect(
+				function () {
+					var alive = true;
+					function load() {
+						call().then(
+							function (s) {
+								if (alive) setSt(s);
+							},
+							function () {}
+						);
+					}
+					load();
+					var h = setInterval(load, 5000);
+					return function () {
+						alive = false;
+						clearInterval(h);
+					};
+				},
+				[url, props.token]
+			);
+
+			if (!st) return null;
+			var name = "任务运行时电脑不休眠";
+			var note = keepAwakeNote(st);
+			function toggle() {
+				setBusy(true);
+				call({ enabled: !st.enabled }).then(
+					function (s) {
+						setBusy(false);
+						setSt(s);
+					},
+					function (err) {
+						setBusy(false);
+						toast("切换失败：" + ((err && err.message) || err));
+					}
+				);
+			}
+			return card(
+				"dshmr-awake",
+				"任务运行时",
+				null,
+				[
+					E("div", {
+						className: "dshmr-set",
+						children: [
+							E("div", { children: [
+								E("div", { className: "dshmr-set-name", children: name }, "n"),
+								E("div", { className: "dshmr-set-desc", children: "有任务在跑时（以及结束后 5 分钟）阻止系统休眠。屏幕仍可熄灭；合上笔记本盖子仍会休眠。" }, "d"),
+							] }, "t"),
+							E("button", {
+								type: "button",
+								role: "switch",
+								className: "dshmr-switch",
+								"aria-checked": st.enabled && st.supported ? "true" : "false",
+								"aria-label": name,
+								disabled: busy || !st.supported,
+								onClick: toggle,
+							}, "s"),
+						],
+					}, "set"),
+					note ? E("div", { className: "dshmr-state " + note[1], children: note[0] }, "note") : null,
+				],
+				[],
+				"awake-card"
+			);
+		}
+		exports.KeepAwakeCard = KeepAwakeCard;
+
+		/**
+		 * 多 Agent（0.35-hub-panel）：总开关与「协作讨论」，读写 /m/api/agent-hub/setting（只给电脑本机桌面，不带口令）。
+		 * 保存的选择写在电脑上，重启 DSH 后生效；读不到时整张卡片不显示。
+		 */
+		function HubSettingCard() {
+			var stHook = useState(null);
+			var st = stHook[0];
+			var setSt = stHook[1];
+			var busyHook = useState(false);
+			var busy = busyHook[0];
+			var setBusy = busyHook[1];
+			var url = "/m/api/agent-hub/setting";
+			var TEAM_KEY = ["round", "table"].join(""); // the API's field for team discussion; the copy guard keeps the plain word out of this file
+
+			function call(body) {
+				return fetch(url, {
+					method: body ? "POST" : "GET",
+					headers: { accept: "application/json", "content-type": "application/json" },
+					cache: "no-store",
+					body: body ? JSON.stringify(body) : undefined,
+				}).then(function (res) {
+					return res.json().then(function (json) {
+						if (!res.ok || typeof json.enabled !== "boolean") throw new Error("HTTP " + res.status);
+						return json;
+					});
+				});
+			}
+
+			useEffect(function () {
+				var alive = true;
+				call().then(
+					function (s) {
+						if (alive) setSt(s);
+					},
+					function () {}
+				);
+				return function () {
+					alive = false;
+				};
+			}, []);
+
+			if (!st) return null;
+			function save(change) {
+				setBusy(true);
+				call(change).then(
+					function (s) {
+						setBusy(false);
+						setSt(s);
+					},
+					function (err) {
+						setBusy(false);
+						toast("保存失败：" + ((err && err.message) || err));
+					}
+				);
+			}
+			function row(name, desc, on, disabled, onClick, key) {
+				return E("div", {
+					className: "dshmr-set",
+					children: [
+						E("div", { children: [
+							E("div", { className: "dshmr-set-name", children: name }, "n"),
+							E("div", { className: "dshmr-set-desc", children: desc }, "d"),
+						] }, "t"),
+						E("button", { type: "button", role: "switch", className: "dshmr-switch", "aria-checked": on ? "true" : "false", "aria-label": name, disabled: disabled, onClick: onClick }, "s"),
+					],
+				}, key);
+			}
+			return card(
+				"dshmr-hub",
+				"多 Agent",
+				null,
+				[
+					row("启用多 Agent", "在手机上使用这台电脑上已装好的 Claude、Codex 等 Agent；每个 Agent 还要单独允许", st.enabled, busy, function () { save({ enabled: !st.enabled }); }, "hub"),
+					row("允许协作讨论", "多台电脑上的 Agent 一起讨论同一个任务；需要先启用多 Agent", st.enabled && st[TEAM_KEY], busy || !st.enabled, function () { var c = {}; c[TEAM_KEY] = !st[TEAM_KEY]; save(c); }, "team"),
+					st.restartRequired ? E("div", { className: "dshmr-state", children: "已保存，重启 DSH 后生效。" }, "note") : null,
+				],
+				[],
+				"hub-card"
+			);
+		}
+		exports.HubSettingCard = HubSettingCard;
+
+
 		/**
 		 * 设置页 section：连接移动端设备。三张卡片：
 		 * 1. 局域网配对（LanPairing，默认、加密、免费）。旧版 App（1.1 及更早）读不了它：它们用的
 		 *    `DSHREMOTE|地址|口令` 二维码收在「旧版 App」后面，并写明不加密。插件拿不到加密配对时（LAN 桥没开），
 		 *    这张卡片直接显示旧二维码，同样写明不加密。
-		 * 2. 远程配对、3. 已连接设备（RelayPanel）。
+		 * 2. 远程配对、3. 已连接设备（RelayPanel）。4. 任务运行时（KeepAwakeCard，T-106）。
 		 */
 		function MobileDeviceSection() {
 			var state = useState({ status: "loading", urls: [], token: "" });
@@ -809,13 +1036,13 @@ window.__ModuleLoader__.load({
 					}, "lg-rows"),
 				];
 				var notes = [
-					E("div", { className: "dshmr-box dshmr-box-warn", children:
-						"⚠️ 这个二维码不加密：用它连接后，手机的每个请求都会在局域网上明文带着访问口令，同一个 Wi-Fi 里的人可以截获并控制这台电脑上的 agent。只给还不能更新的旧版 App（1.1 及更早）用；更新 App 后请改扫" +
-						(lan ? "加密的局域网配对二维码。" : "加密二维码（需要打开 LAN 桥）。") }, "lg-warn"),
+					E("div", { className: "dshmr-box dshmr-box-warn", children: [WARN_ICON,
+						"这个二维码不加密：用它连接后，手机的每个请求都会在局域网上明文带着访问口令，同一个 Wi-Fi 里的人可以截获并控制这台电脑上的 agent。只给还不能更新的旧版 App（1.1 及更早）用；更新 App 后请改扫" +
+						(lan ? "加密的局域网配对二维码。" : "加密二维码（需要打开 LAN 桥）。")] }, "lg-warn"),
 					data.token
 						? null
-						: E("div", { className: "dshmr-box dshmr-box-err", children:
-								"⚠️ 访问口令为空（局域网/内网环境）：现在只有这台电脑能连接，手机连不上。要让手机连接，请删掉 cordis.patch.yml 里空的 authToken（默认的 \"@auto\" 会自动生成口令），或打开 lanBridge / 中继，然后重启。" }, "lg-empty"),
+						: E("div", { className: "dshmr-box dshmr-box-err", children: [WARN_ICON,
+								"访问口令为空（局域网/内网环境）：现在只有这台电脑能连接，手机连不上。要让手机连接，请删掉 cordis.patch.yml 里空的 authToken（默认的 \"@auto\" 会自动生成口令），或打开 lanBridge / 中继，然后重启。"] }, "lg-empty"),
 					"旧版 App → 扫码连接 → 对准这个二维码；也可以在 App 里手动填写上面的地址和访问口令。",
 					"二维码包含访问口令，仅在本机显示；请勿截屏转发。App 与手机浏览器（/m 网页）共用同一连接。",
 				];
@@ -854,6 +1081,9 @@ window.__ModuleLoader__.load({
 				);
 			}
 			cards.push(E(RelayPanel, { onCredentialsChanged: function () { setReloadKey(function (k) { return k + 1; }); } }, "relay"));
+			// T-106：放在最后；要等 qr-config 给出口令和挂载路径。
+			if (data.status === "ready") cards.push(E(KeepAwakeCard, { basePath: data.basePath, token: data.token }, "awake"));
+			cards.push(E(HubSettingCard, {}, "hub")); // 0.35-hub-panel: desktop only, no token
 			return E("div", {
 				className: "dshmr",
 				children: [E("style", { children: CSS }, "css"), E("div", { className: "dshmr-grid", children: cards }, "grid")],

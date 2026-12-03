@@ -29,6 +29,26 @@ export const DEFAULT_WARM_UP_TITLE_BUDGET_MS = 10_000;
 /** The project's public relays (T-48): Cloudflare first, then the Hong Kong node (relay/hk/). */
 export const DEFAULT_RELAY_URLS = Object.freeze(["wss://dsh.claud.ing", "wss://hk-relay.dsh.claud.ing"]);
 
+/** Where push goes unless the configuration says otherwise (owner decision 2026-12-01): our Worker. */
+export const DEFAULT_PUSH_ENDPOINT = "https://dsh.claud.ing";
+
+/**
+ * The Live Activity push address as configured; "" or null = off. Not written at all: our server, unless the
+ * relay is switched off (`relay.enabled: false` asked for nothing to go to our servers). Resolved here, not by
+ * a schema default: DSH hands apply() the raw config.
+ */
+export function liveActivityEndpoint(config) {
+	const own = config?.liveActivityPush?.endpoint;
+	if (own !== undefined) return own ?? "";
+	return config?.relay?.enabled === false ? "" : DEFAULT_PUSH_ENDPOINT;
+}
+
+/** The notification push address: `phonePush.endpoint` when written ("" = off), else the Live Activity's. */
+export function notifyEndpoint(config) {
+	const own = config?.phonePush?.endpoint;
+	return own !== undefined ? own ?? "" : liveActivityEndpoint(config);
+}
+
 /** 插件配置 schema。 */
 export const Config = z.object({
 	/** 移动页挂载路径：单段、以 / 开头。禁止 "/"（会劫持桌面 SPA fallback）。 */
@@ -159,6 +179,10 @@ export const Config = z.object({
 			// v2.9.0 review(M#7)：port 合法区间 1-65535（0=随机端口会与上报地址错位），host 非空
 			port: z.number().min(1).max(65535).default(3080),
 			host: z.string().min(1).default("0.0.0.0"),
+			// Audit 2026-12-02 (T-25/T-71, D-14(d)): what the token sent in clear from another device may still do while
+			// the encrypted LAN path exists. "auto": never files or push registration; the rest only on installs that
+			// may still have an old-QR phone (lib/lan-plaintext.js). "refuse": nothing. "allow": everything (the old behaviour).
+			plainToken: z.union([z.const("auto"), z.const("allow"), z.const("refuse")]).default("auto"),
 		})
 		.default({}),
 	/**
@@ -201,11 +225,25 @@ export const Config = z.object({
 	/**
 	 * Live Activity pushes (T-36, lib/live-activity.js): the phone registers its Live Activity's push token and the
 	 * plugin keeps it current through the DSH Worker (`<endpoint>/api/push/live-activity`, which holds the APNs key).
-	 * Empty (default): nothing is sent; the Live Activity then updates only while the app is open.
+	 * Not written: DEFAULT_PUSH_ENDPOINT (see liveActivityEndpoint). The content (state, session title) is not
+	 * end-to-end encrypted. `endpoint: ""` turns it off, and with it the notifications unless `phonePush` says
+	 * otherwise; the Live Activity then updates only while the app is open. Nothing is sent before a phone
+	 * registers a push token.
 	 */
 	liveActivityPush: z
 		.object({
-			endpoint: z.string().default(""),
+			endpoint: z.string(),
+			/** T-84: send the session title in Live Activity updates (they cannot be sealed: Apple and our server can read it). Off by default. */
+			titles: z.boolean(),
+		})
+		.default({}),
+	/**
+	 * Phone notifications (T-42, lib/phone-push.js), end-to-end encrypted, through
+	 * `<endpoint>/api/push/notify`. Not written: the same address as `liveActivityPush`. `endpoint: ""`: off.
+	 */
+	phonePush: z
+		.object({
+			endpoint: z.string(),
 		})
 		.default({}),
 	/**
@@ -320,6 +358,17 @@ export const Config = z.object({
 			activeWindowMs: 30 * 60_000,
 		}),
 	/**
+	 * Result card at the end of a turn (T-104, plan §5.18; lib/turn-result.js). On: at turn start the plugin notes the
+	 * working tree (git status, or the files the agent's tools write), and at turn end sends the `turn/result` frame
+	 * (changed files, test/build commands with their exit status, the agent's last reply). Off: nothing is noted or
+	 * sent and `/bootstrap` does not list `turn-result`, exactly as 3.5.x. Results stay in memory, never on disk.
+	 */
+	turnResult: z
+		.object({
+			enabled: z.boolean().default(true),
+		})
+		.default({}),
+	/**
 	 * Break reminder (T-15, plan §5.7, D10). After 2 hours of continuous activity from any client
 	 * (a gap of 10 minutes or more starts the count again) the PC sends one reminder: an SSE
 	 * `break/reminder` event for the app, plus a push when no app is connected. At most once per
@@ -329,6 +378,40 @@ export const Config = z.object({
 	 * `enabled: false` turns it off for this PC whatever the app says.
 	 */
 	breakReminder: z
+		.object({
+			enabled: z.boolean(),
+		})
+		.default({}),
+	/**
+	 * Agent Hub (R5, T-88–T-90, plan §5.13): the phone drives the coding agents already installed on this computer
+	 * (Claude, Codex, Gemini … from the official ACP registry) as well as DSH. Off by default: with it off every
+	 * `/api/agents*` route answers 404 and nothing else changes (3.5.x behaviour). Turning it on lists the agents;
+	 * each one still needs its own "allowed to connect to the phone" switch (`~/.dsh/acp/switches.json`, off by
+	 * default; `npx dsh-mobile-agents allow <agent>` or the phone).
+	 *   `roundtable`  the team discussion across computers (T-95); off by default.
+	 *   `npmRegistry` an npm mirror for the one-off adapter install of Claude / Codex (empty: npm's own setting).
+	 *   `idleMinutes` an agent process with no turn running ends after this long (its session stays on the computer).
+	 *   `maxProcesses` agent processes the Hub runs at once (sessions and short reads); one more is refused (429).
+	 *   `team`        delegation between agents (T-93): each session gets the `dsh-team` MCP tools; false = none.
+	 *   `maxDelegations` delegated sub-sessions that may run at once.
+	 */
+	agentHub: z
+		.object({
+			enabled: z.boolean().default(false),
+			roundtable: z.boolean().default(false),
+			npmRegistry: z.string().default(""),
+			idleMinutes: z.number().min(1).max(24 * 60).default(15),
+			maxProcesses: z.number().min(1).max(64).default(8),
+			team: z.boolean().default(true),
+			maxDelegations: z.number().min(1).max(16).default(2),
+		})
+		.default({ enabled: false, roundtable: false, npmRegistry: "", idleMinutes: 15, maxProcesses: 8, team: true, maxDelegations: 2 }),
+	/**
+	 * Keep the computer awake while a task runs (T-106, plan §5.18): while any session is running,
+	 * and 5 minutes after, the plugin blocks system sleep (the display may still sleep). On unless
+	 * set to false here. The switch in the phone's settings for this computer wins over this value.
+	 */
+	keepAwake: z
 		.object({
 			enabled: z.boolean(),
 		})

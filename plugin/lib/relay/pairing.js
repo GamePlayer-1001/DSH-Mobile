@@ -20,6 +20,7 @@
  * the old token QR for apps that cannot be updated yet, labelled as unencrypted.
  */
 import { b64u } from "./crypto.js";
+import { trimTrailingSlashes } from "../trim-slashes.js";
 
 const ROOM_RE = /^[0-9a-f]{32}$/;
 const MAX_URIS = 4;
@@ -71,8 +72,8 @@ export function buildPairingUri({ relays, roomId, pcPub, otp, name, lan = [] }) 
 	q.set("room", roomId);
 	q.set("pk", b64u.enc(pcPub));
 	q.set("otp", otp);
-	for (const r of relays) q.append("r", r.replace(/\/+$/, ""));
-	for (const l of lanOk) q.append("lan", l.replace(/\/+$/, ""));
+	for (const r of relays) q.append("r", trimTrailingSlashes(r));
+	for (const l of lanOk) q.append("lan", trimTrailingSlashes(l));
 	if (name) q.set("n", String(name).slice(0, 40));
 	return `dsh://pair?${q.toString()}`;
 }
@@ -94,10 +95,10 @@ export function parsePairingUri(uri) {
 	if (pk.length !== 32) throw new Error("bad public key");
 	const otp = p.get("otp") ?? "";
 	if (otp.length < 16 || otp.length > 64 || !/^[A-Za-z0-9_-]+$/.test(otp)) throw new Error("bad pairing code");
-	const relays = p.getAll("r").map((r) => r.replace(/\/+$/, ""));
+	const relays = p.getAll("r").map((r) => trimTrailingSlashes(r));
 	if (relays.length > MAX_URIS || (v === "1" && relays.length === 0)) throw new Error(v === "1" ? "need 1-4 relay urls" : "need 0-4 relay urls");
 	for (const r of relays) if (!isAllowedRelayUrl(r)) throw new Error("relay url must be wss://");
-	const lan = p.getAll("lan").filter(isAllowedLanUrl).map((l) => l.replace(/\/+$/, "")).slice(0, MAX_URIS);
+	const lan = p.getAll("lan").filter(isAllowedLanUrl).map((l) => trimTrailingSlashes(l)).slice(0, MAX_URIS);
 	if (relays.length === 0 && lan.length === 0) throw new Error("need a relay url or a LAN address");
 	return { room, pk, otp, relays, lan, name: p.get("n") ?? "" };
 }

@@ -39,7 +39,6 @@
 import { readBody, sendError, sendJson } from "./http-util.js";
 
 /** Feature name in /bootstrap `features` (the app's PluginFeature.hostPlugins). */
-export const HOST_PLUGINS_FEATURE = "host-plugins";
 
 /** This plugin's own names: never switched off or reconfigured from the phone. */
 export const SELF_NAMES = Object.freeze(["@dsh-mobile/mobile-remote", "mobile-remote"]);

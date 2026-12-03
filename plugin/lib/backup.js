@@ -23,6 +23,7 @@
 import { createCipheriv, createDecipheriv, randomBytes, scrypt } from "node:crypto";
 import { SCOPES } from "./memory/store.js";
 import { parseHm } from "./notify-copy.js";
+import { MAX_IMPORTED_CARDS, validatePersonaCard } from "./persona-cards.js";
 
 /** 文件里的格式标记。读到别的值说明这不是我们的备份，不要试着"尽力解析"。 */
 export const BACKUP_FORMAT = "dsh-mobile-backup";
@@ -55,6 +56,47 @@ export const BACKUP_EXCLUDES = [
   "session-titles / session-activity / session-message-time（与本机会话 id 绑定）",
 ];
 
+/** T-103: hand-off templates the user wrote on the phone. The phone owns them; a backup only carries them. */
+export const MAX_HANDOFF_CLAUSES = 20;
+export const MAX_HANDOFF_TITLE = 20;
+export const MAX_HANDOFF_TEXT = 500;
+
+/**
+ * Keeps the entries that are `{ title, text }` within the limits (counted in code points; a clause is
+ * one line). Anything else is dropped: the list comes from the phone or from a file.
+ */
+export function sanitizeHandoff(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (out.length >= MAX_HANDOFF_CLAUSES) break;
+    if (typeof item?.title !== "string" || typeof item?.text !== "string") continue;
+    const title = item.title.replace(/[\r\n\u2028\u2029]+/g, " ").trim();
+    const text = item.text.replace(/[\r\n\u2028\u2029]+/g, " ").trim();
+    if (!title || !text || [...title].length > MAX_HANDOFF_TITLE || [...text].length > MAX_HANDOFF_TEXT) continue;
+    const key = `${title}\u0000${text}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ title, text });
+  }
+  return out;
+}
+
+/** T-31: the imported persona cards that pass the same check as an import; at most MAX_IMPORTED_CARDS, no repeated id. */
+export function sanitizePersonaCards(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const card of raw) {
+    if (out.length >= MAX_IMPORTED_CARDS) break;
+    if (!validatePersonaCard(card).ok || seen.has(card.id)) continue;
+    seen.add(card.id);
+    out.push(structuredClone(card));
+  }
+  return out;
+}
+
 /**
  * 生成备份对象。
  *
@@ -62,10 +104,16 @@ export const BACKUP_EXCLUDES = [
  * @param {object|null} e.store 记忆库（null = 记忆功能没开，仍可备份人格）
  * @param {{get: () => object}} e.prefs 助手偏好
  * @param {() => number} [e.now]
+ * @param {unknown} [e.handoff] hand-off templates sent by the phone (T-103); absent or empty = not in the file
+ * @param {unknown[]} [e.personaCards] the persona cards imported on this computer (T-31); none = not in the file
  */
-export function buildBackup({ store, prefs, now = () => Date.now() }) {
+export function buildBackup({ store, prefs, now = () => Date.now(), handoff, personaCards }) {
   const memories = store ? store.exportAll() : [];
+  const clauses = sanitizeHandoff(handoff);
+  const cards = sanitizePersonaCards(personaCards);
   return {
+    ...(clauses.length > 0 ? { handoff: clauses } : {}),
+    ...(cards.length > 0 ? { personaCards: cards } : {}),
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
     createdAt: new Date(now()).toISOString(),
@@ -175,6 +223,8 @@ export async function encryptBackup(backup, passphrase) {
   return {
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
+    // T-103: lets the phone tell whether this plugin put its hand-off templates inside.
+    ...(backup?.handoff || backup?.personaCards ? { includes: [...(backup.handoff ? ["handoff"] : []), ...(backup.personaCards ? ["personaCards"] : [])] } : {}),
     encrypted: {
       kdf: { name: KDF.name, N: KDF.N, r: KDF.r, p: KDF.p, salt: salt.toString("base64") },
       cipher: "aes-256-gcm",
@@ -277,7 +327,7 @@ function validateMemory(raw, index) {
  * @param {{get: () => object}} e.prefs
  * @returns {{ok: boolean, error?: string, counts: object, items: object[], skipped: object[], assistant: object|null}}
  */
-export function planRestore(payload, { store, prefs }) {
+export function planRestore(payload, { store, prefs, personaCards } = {}) {
   const empty = {
     ok: false,
     counts: { total: 0, willAdd: 0, willSkip: 0, invalid: 0 },
@@ -382,7 +432,14 @@ export function planRestore(payload, { store, prefs }) {
     if (Object.keys(next).length > 0) assistant = next;
   }
 
+  const handoff = sanitizeHandoff(payload.handoff);
+  // T-31: cards new to this computer only; an id already imported here is kept as it is (restore never overwrites).
+  const have = new Set((personaCards?.imported?.() ?? []).map((c) => c.id));
+  const cards = sanitizePersonaCards(payload.personaCards).filter((c) => !have.has(c.id)).slice(0, Math.max(0, MAX_IMPORTED_CARDS - have.size));
+
   return {
+    ...(handoff.length > 0 ? { handoff } : {}),
+    ...(cards.length > 0 ? { personaCards: cards } : {}),
     ok: true,
     backupVersion: payload.version,
     createdAt: payload.createdAt ?? null,
@@ -405,8 +462,8 @@ export function planRestore(payload, { store, prefs }) {
  *
  * @returns {{ok: boolean, error?: string, added: number, skipped: number, invalid: number, assistant: boolean}}
  */
-export function applyRestore(payload, { store, prefs }) {
-  const plan = planRestore(payload, { store, prefs });
+export function applyRestore(payload, { store, prefs, personaCards } = {}) {
+  const plan = planRestore(payload, { store, prefs, personaCards });
   if (!plan.ok) {
     return {
       ok: false,
@@ -459,8 +516,20 @@ export function applyRestore(payload, { store, prefs }) {
       // 人格恢复失败不影响记忆：两块分别报告，不混成一个"失败"。
     }
   }
+  let cardsAdded = 0;
+  for (const card of plan.personaCards ?? []) {
+    try {
+      personaCards.import(card);
+      cardsAdded += 1;
+    } catch {
+      /* a card that no longer fits: the rest still go in */
+    }
+  }
   return {
     ok: true,
+    ...(cardsAdded > 0 ? { personaCardsAdded: cardsAdded } : {}),
+    // T-103: nothing to write on the computer; the phone adds these to its own list.
+    ...(plan.handoff ? { handoff: plan.handoff } : {}),
     added,
     // 计划里的跳过 + 写入时失败的
     skipped: plan.skipped.length,

@@ -11,7 +11,7 @@ import { NOT_HANDLED } from "./route-groups.js";
 
 export async function handleBackupRoutes(deps, req, res, url, rest, method, miss) {
 	const {
-		assistantPrefs, error, getMemoryStore, readJson,
+		assistantPrefs, error, getMemoryStore, personaCards, readJson,
 	} = deps;
 	// 备份 / 恢复 / 预演恢复（v3.4.0，P1-16）。
 	//
@@ -24,10 +24,12 @@ export async function handleBackupRoutes(deps, req, res, url, rest, method, miss
 		// GET：明文备份。POST {passphrase}：同一份备份，用口令加密（T-63，可选）。
 		// 口令放在请求体里，不放 URL：URL 会进日志与历史记录。
 		let passphrase;
+		let handoff;
 		if (method === "POST") {
 			const body = await readJson(req, res);
 			if (body === undefined) return;
 			passphrase = body?.passphrase;
+			handoff = body?.handoff; // T-103
 			const problem = passphraseProblem(passphrase); // A-16: 15+ characters, not an obvious one
 			if (problem) return error(res, 400, "weak-passphrase", problem);
 		} else if (method !== "GET" && method !== "HEAD") {
@@ -52,6 +54,8 @@ export async function handleBackupRoutes(deps, req, res, url, rest, method, miss
 			// 记忆没开（null）时仍可备份人格：两块独立，不该因为一个没开就整份不给。
 			store,
 			prefs: assistantPrefs,
+			handoff,
+			personaCards: personaCards?.imported?.(),
 		});
 		sendJson(res, 200, passphrase === undefined ? backup : await encryptBackup(backup, passphrase));
 		return;
@@ -116,7 +120,7 @@ export async function handleBackupRoutes(deps, req, res, url, rest, method, miss
 			return error(res, 503, "memory-unavailable", `记忆库打不开：${err?.message ?? err}`);
 		}
 		if (dryRun) {
-			const plan = planRestore(payload, { store, prefs: assistantPrefs });
+			const plan = planRestore(payload, { store, prefs: assistantPrefs, personaCards });
 			if (!plan.ok) {
 				return error(res, 400, "bad-backup", plan.error ?? "备份不合法");
 			}
@@ -129,10 +133,12 @@ export async function handleBackupRoutes(deps, req, res, url, rest, method, miss
 				counts: plan.counts,
 				skipped: plan.skipped.slice(0, 50),
 				assistant: plan.assistant,
+				...(plan.handoff ? { handoff: plan.handoff } : {}),
+				...(plan.personaCards ? { personaCards: plan.personaCards.length } : {}),
 			});
 			return;
 		}
-		const result = applyRestore(payload, { store, prefs: assistantPrefs });
+		const result = applyRestore(payload, { store, prefs: assistantPrefs, personaCards });
 		if (!result.ok) {
 			return error(res, 400, "bad-backup", result.error ?? "备份不合法");
 		}

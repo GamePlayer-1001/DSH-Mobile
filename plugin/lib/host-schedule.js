@@ -31,7 +31,6 @@
 import { readBody, sendError, sendJson } from "./http-util.js";
 
 /** Feature name in /bootstrap `features` (shared with the app's PluginFeature.schedules). */
-export const SCHEDULES_FEATURE = "schedules";
 
 const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const TITLE_MAX = 120; // the host's own limit

@@ -175,4 +175,4 @@ export class NoiseResponder {
 	}
 }
 
-export { x25519Generate as generateStaticKey, x25519PublicOf as publicKeyOf, equalBytes };
+export { equalBytes };
