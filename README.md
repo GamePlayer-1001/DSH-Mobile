@@ -1,10 +1,10 @@
-# DSH Mobile
+# DSH Mobile-Agent Remote
 
 **DeepSeek Harness 的独立手机端工具** —— 在手机上给电脑里的 Agent 派活、看进度、收通知、审批操作。
 **An independent mobile tool for DeepSeek Harness** — send work to the agent on your computer, watch progress, get notified and approve actions from your phone.
 
-> DSH Mobile 是 DeepSeek Harness 的独立手机端工具，与 DeepSeek 没有隶属或背书关系。
-> DSH Mobile is an independent mobile tool for DeepSeek Harness. It is not affiliated with or endorsed by DeepSeek.
+> DSH Mobile-Agent Remote 是 DeepSeek Harness 的独立手机端工具，与 DeepSeek 没有隶属或背书关系。
+> DSH Mobile-Agent Remote is an independent mobile tool for DeepSeek Harness. It is not affiliated with or endorsed by DeepSeek.
 
 官网 / Website: <https://dsh.claud.ing/> · 支持 / Support: <https://dsh.claud.ing/support/>
 
@@ -21,7 +21,7 @@ This project authorizes [DSH Plugin](https://dsh-plugin.org/) (https://dsh-plugi
 dsh plugin --profile web add @dsh-mobile/mobile-remote
 ```
 
-  源码安装 / From source: `dsh plugin --profile web add github:GamePlayer-1001/DSH-Mobile`
+  源码安装 / From source: `dsh plugin --profile web add github:GamePlayer-1001/DSH-Mobile-Agent-Remote`
 - **模块 / Module:** `plugin/lib/index.js` 导出 `name` 与 `apply(ctx, config)`；根 `package.json` 写明包名与版本，`dsh.bundle` 指向 `plugin/cordis.patch.yml`。 / exports `name` and `apply(ctx, config)`; the root `package.json` declares the package name and version, and `dsh.bundle` points at `plugin/cordis.patch.yml`.
 - **风险与权限 / Risks and permissions:**
   - 插件在电脑上开一个带访问口令的 HTTP 服务（默认只服务局域网），可读写本机 DSH 会话、模型与权限配置；口令泄露等于交出远程操作权。 / The plugin runs a token-protected HTTP service on the computer (LAN only by default) that can read and change DSH sessions, models and permission settings; a leaked token gives remote control.
@@ -74,7 +74,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues privately as desc
 
 ## 名称与形象 / Name and artwork
 
-代码按上表的许可证开放。「DSH Mobile」名称、图标、角色形象和商店素材不在任何开源许可证之内，保留所有权利；Fork 或衍生作品请换用自己的名称和图标。
-The code is licensed as listed above. The "DSH Mobile" name, icons, character artwork and store materials are not covered by any of these licenses; all rights reserved. Forks and derived works must use their own name and icons.
+代码按上表的许可证开放。「DSH Mobile」「DSH Mobile-Agent Remote」名称、图标、角色形象和商店素材不在任何开源许可证之内，保留所有权利；Fork 或衍生作品请换用自己的名称和图标。
+The code is licensed as listed above. The "DSH Mobile" and "DSH Mobile-Agent Remote" names, icons, character artwork and store materials are not covered by any of these licenses; all rights reserved. Forks and derived works must use their own name and icons.
 
 Copyright (c) 2026 GamePlayer-1001
